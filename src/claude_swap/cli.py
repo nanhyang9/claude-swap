@@ -800,6 +800,60 @@ def _chatgpt_command(argv: list[str]) -> None:
         print(f"  {line}")
 
 
+def _gemini_command(argv: list[str]) -> None:
+    """Handle `cswap antigravity|agy|gemini [--json]`: show Antigravity quota."""
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} antigravity",
+        description=(
+            "Show Antigravity (Gemini) plan quota (5h and weekly limits per "
+            "model group) via `agy usage --json`. Falls back to legacy Gemini "
+            "CLI credentials when --gemini-home is given or `agy` is absent."
+        ),
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON")
+    parser.add_argument(
+        "--agy-path",
+        metavar="PATH",
+        help="Path to the Antigravity CLI (`agy`) executable",
+    )
+    parser.add_argument(
+        "--gemini-home",
+        metavar="DIR",
+        help="Legacy Gemini CLI config directory (default: $GEMINI_CLI_HOME/.gemini or ~/.gemini)",
+    )
+    args = parser.parse_args(argv)
+
+    from pathlib import Path
+
+    from claude_swap.gemini_usage import format_usage_lines, get_gemini_usage
+
+    home = Path(args.gemini_home).expanduser() if args.gemini_home else None
+    try:
+        if args.agy_path:
+            usage = get_gemini_usage(home, agy_path=args.agy_path)
+        else:
+            usage = get_gemini_usage(home)
+    except ClaudeSwitchError as e:
+        if args.json:
+            print(json.dumps(error_envelope(e), indent=2))
+        else:
+            error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+        sys.exit(130)
+
+    if args.json:
+        print(json.dumps(usage.to_json(), indent=2))
+        return
+    heading = "Antigravity" if usage.provider == "antigravity" else "Gemini"
+    who = f" {usage.email}" if usage.email else ("" if usage.provider == "antigravity" else " Gemini account")
+    plan = f" {muted(f'[{usage.plan}]')}" if usage.plan else ""
+    print(f"{bolded(heading)}{who}{plan}")
+    for line in format_usage_lines(usage):
+        print(f"  {line}")
+
+
 def _threshold_command(argv: list[str]) -> None:
     """Handle `cswap threshold [NUM|EMAIL|ALIAS] [PCT] [--unset]`.
 
@@ -1425,6 +1479,9 @@ def main() -> None:
     if argv and argv[0] in ("chatgpt", "codex"):
         _chatgpt_command(argv[1:])
         return
+    if argv and argv[0] in ("gemini", "antigravity", "agy"):
+        _gemini_command(argv[1:])
+        return
 
     # Bare `cswap` in an interactive terminal opens the TUI dashboard (like
     # lazygit/k9s). TTY-gated on both ends so scripts and pipes keep getting
@@ -1452,6 +1509,7 @@ Commands:
   %(prog)s add-token [TOKEN|-]        register a setup-token or API key
   %(prog)s setup-token [--new]        add via `claude setup-token` (new or existing)
   %(prog)s chatgpt                    show ChatGPT (Codex) plan usage
+  %(prog)s antigravity                show Antigravity (Gemini) plan quota
   %(prog)s remove <num|email>         remove an account
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
