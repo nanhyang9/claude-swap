@@ -85,7 +85,9 @@ final class UsageStore: ObservableObject {
         refresh()
     }
 
-    /// Display order chosen by dragging, as Account.orderKey values.
+    /// Panel card order chosen by dragging: Account.orderKey values, plus
+    /// `chatgptSource` / `geminiSource` for those cards. The stored name
+    /// predates the service cards, so saved account orders still apply.
     @Published private(set) var accountOrder: [String] =
         UserDefaults.standard.stringArray(forKey: "accountOrder") ?? []
 
@@ -105,15 +107,45 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    /// Move the dragged account to the position of `target`.
-    func moveAccount(_ dragged: String, to target: String) {
+    /// One draggable card in the panel.
+    enum PanelCard: Identifiable {
+        case account(Account)
+        case chatgpt
+        case gemini
+
+        var id: String {
+            switch self {
+            case .account(let account): return account.orderKey
+            case .chatgpt: return UsageStore.chatgptSource
+            case .gemini: return UsageStore.geminiSource
+            }
+        }
+    }
+
+    /// Cards in the user's order; cards not placed yet follow in the default
+    /// order (accounts by slot, then ChatGPT, then Antigravity).
+    var orderedCards: [PanelCard] {
+        var cards = accounts.sorted { $0.number < $1.number }.map(PanelCard.account)
+        if showChatGPT { cards.append(.chatgpt) }
+        if showGemini { cards.append(.gemini) }
+        let rank = Dictionary(
+            accountOrder.enumerated().map { ($1, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        return cards.enumerated().sorted { a, b in
+            (rank[a.element.id] ?? Int.max, a.offset) < (rank[b.element.id] ?? Int.max, b.offset)
+        }.map(\.element)
+    }
+
+    /// Move the dragged card to the position of `target`.
+    func moveCard(_ dragged: String, to target: String) {
         guard dragged != target else { return }
-        var keys = orderedAccounts.map(\.orderKey)
+        var keys = orderedCards.map(\.id)
         guard let from = keys.firstIndex(of: dragged),
               let to = keys.firstIndex(of: target) else { return }
         keys.remove(at: from)
         keys.insert(dragged, at: to)
-        // Keep remembered positions of accounts that are currently removed.
+        // Keep remembered positions of cards that are currently removed or hidden.
         let current = Set(keys)
         accountOrder = keys + accountOrder.filter { !current.contains($0) }
         UserDefaults.standard.set(accountOrder, forKey: "accountOrder")

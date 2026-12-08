@@ -94,6 +94,9 @@ working on it is not something claude-swap is tested for.
 - **Bars** are green under 50%, amber to 75%, orange to 90%, red above; each
   window shows the time left and the reset date and time.
 
+In the panel, drag any card (Claude accounts, ChatGPT, Antigravity) onto
+another to reorder them.
+
 **Menu bar display** (Settings) chooses which accounts and services appear in
 the menu bar. For an enabled row, the 5h / 7d checkboxes hide a window (the last
 visible one stays on), and each Antigravity group gets its own row. Drag the

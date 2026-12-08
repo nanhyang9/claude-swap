@@ -24,7 +24,7 @@ struct ContentView: View {
     @EnvironmentObject private var store: UsageStore
     @State private var expandedOverride: [Int: Bool] = [:]
     @State private var panel: Panel = .usage
-    /// orderKey of the card being dragged, while a drag is in progress.
+    /// Id of the card being dragged, while a drag is in progress.
     @State private var draggingKey: String?
 
     var body: some View {
@@ -169,6 +169,12 @@ struct ContentView: View {
     private var usagePanel: some View {
         VStack(alignment: .leading, spacing: 10) {
             StatusMessages()
+            cards
+        }
+    }
+
+    private var cards: some View {
+        VStack(spacing: 8) {
             if store.accounts.isEmpty {
                 Text(verbatim: store.isLoading
                      ? "Loading…"
@@ -177,57 +183,56 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .card()
-            } else {
-                cards
             }
-            if store.showChatGPT {
-                ChatGPTCard(usage: store.chatgpt, error: store.chatgptError)
-            }
-            if store.showGemini {
-                GeminiCard(usage: store.gemini, error: store.geminiError)
-            }
-        }
-    }
-
-    private var cards: some View {
-        VStack(spacing: 8) {
-            ForEach(store.orderedAccounts) { account in
-                AccountCard(
-                    account: account,
-                    expanded: binding(for: account),
-                    actionsDisabled: store.busyMessage != nil,
-                    onSwitch: { store.switchTo(account) },
-                    onRenew: {
-                        show(.account(.renew(
-                            number: account.number,
-                            email: account.email,
-                            name: account.displayName,
-                            kind: account.credentialKind
-                        )))
-                    },
-                    onRemove: { store.removeAccount(account) }
-                )
+            ForEach(store.orderedCards) { card in
                 // Drag a card onto another to reorder (the order is kept in
                 // this app only; cswap's slot numbers are unchanged).
-                .opacity(draggingKey == account.orderKey ? 0.45 : 1)
-                .onDrag {
-                    draggingKey = account.orderKey
-                    return NSItemProvider(object: account.orderKey as NSString)
-                }
-                .onDrop(
-                    of: [UTType.text],
-                    delegate: CardDropDelegate(
-                        target: account.orderKey,
-                        dragging: $draggingKey,
-                        move: { store.moveAccount($0, to: $1) }
+                cardView(card)
+                    .opacity(draggingKey == card.id ? 0.45 : 1)
+                    .onDrag {
+                        draggingKey = card.id
+                        return NSItemProvider(object: card.id as NSString)
+                    }
+                    .onDrop(
+                        of: [UTType.text],
+                        delegate: CardDropDelegate(
+                            target: card.id,
+                            dragging: $draggingKey,
+                            move: { store.moveCard($0, to: $1) }
+                        )
                     )
-                )
             }
         }
         // A drop between or below the cards still ends the drag.
         .onDrop(of: [UTType.text], isTargeted: nil) { _ in
             draggingKey = nil
             return true
+        }
+    }
+
+    @ViewBuilder
+    private func cardView(_ card: UsageStore.PanelCard) -> some View {
+        switch card {
+        case .account(let account):
+            AccountCard(
+                account: account,
+                expanded: binding(for: account),
+                actionsDisabled: store.busyMessage != nil,
+                onSwitch: { store.switchTo(account) },
+                onRenew: {
+                    show(.account(.renew(
+                        number: account.number,
+                        email: account.email,
+                        name: account.displayName,
+                        kind: account.credentialKind
+                    )))
+                },
+                onRemove: { store.removeAccount(account) }
+            )
+        case .chatgpt:
+            ChatGPTCard(usage: store.chatgpt, error: store.chatgptError)
+        case .gemini:
+            GeminiCard(usage: store.gemini, error: store.geminiError)
         }
     }
 
@@ -542,6 +547,10 @@ struct ChatGPTCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .help("Drag to reorder")
                 ProviderIconView(provider: .chatgpt, size: 14)
                 Text(verbatim: "ChatGPT")
                     .font(.system(size: 13, weight: .semibold))
@@ -609,6 +618,10 @@ struct GeminiCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .help("Drag to reorder")
                 ProviderIconView(provider: .gemini, size: 14)
                 Text(verbatim: usage?.displayTitle ?? "Antigravity")
                     .font(.system(size: 13, weight: .semibold))
