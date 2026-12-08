@@ -21,10 +21,29 @@ final class UsageStore: ObservableObject {
     @Published private(set) var chatgpt: ChatGPTUsage?
     @Published private(set) var chatgptError: String?
 
+    @Published private(set) var gemini: GeminiUsage?
+    @Published private(set) var geminiError: String?
+
     @Published var showChatGPT: Bool {
         didSet {
             UserDefaults.standard.set(showChatGPT, forKey: Self.showChatGPTKey)
             if showChatGPT { refresh(forceChatGPT: true) }
+        }
+    }
+
+    @Published var showGemini: Bool {
+        didSet {
+            UserDefaults.standard.set(showGemini, forKey: Self.showGeminiKey)
+            if showGemini { refresh(forceGemini: true) }
+        }
+    }
+
+    /// Ordered list of accounts/services shown in the menu bar:
+    /// `"claude:active"`, `"claude:<orderKey>"`, `"chatgpt"`, `"gemini"`.
+    /// Services with 2+ accounts default to their active account (`"claude:active"`).
+    @Published var menuBarSources: [String] {
+        didSet {
+            UserDefaults.standard.set(menuBarSources, forKey: Self.menuBarSourcesKey)
         }
     }
 
@@ -80,15 +99,48 @@ final class UsageStore: ObservableObject {
         UserDefaults.standard.set(accountOrder, forKey: "accountOrder")
     }
 
+    static let claudeActiveSource = "claude:active"
+    static let chatgptSource = "chatgpt"
+    static let geminiSource = "gemini"
+    static let defaultMenuBarSources = [claudeActiveSource, chatgptSource, geminiSource]
+
+    static func claudeAccountSource(_ account: Account) -> String {
+        "claude:\(account.orderKey)"
+    }
+
+    func isMenuBarSourceEnabled(_ key: String) -> Bool {
+        menuBarSources.contains(key)
+    }
+
+    func setMenuBarSource(_ key: String, enabled: Bool) {
+        if enabled {
+            if !menuBarSources.contains(key) {
+                menuBarSources.append(key)
+            }
+        } else {
+            menuBarSources.removeAll { $0 == key }
+        }
+    }
+
     private static let showChatGPTKey = "showChatGPT"
+    private static let showGeminiKey = "showGemini"
+    private static let menuBarSourcesKey = "menuBarSources"
     private let refreshInterval: TimeInterval = 60
     private let chatgptInterval: TimeInterval = 300
+    private let geminiInterval: TimeInterval = 300
     private var lastChatGPTFetch: Date?
+    private var lastGeminiFetch: Date?
     private var timer: Timer?
 
     init() {
         let defaults = UserDefaults.standard
         showChatGPT = defaults.object(forKey: Self.showChatGPTKey) as? Bool ?? true
+        showGemini = defaults.object(forKey: Self.showGeminiKey) as? Bool ?? true
+        if let saved = defaults.stringArray(forKey: Self.menuBarSourcesKey) {
+            menuBarSources = saved
+        } else {
+            menuBarSources = Self.defaultMenuBarSources
+        }
         cswapPath = defaults.string(forKey: CswapCLI.pathDefaultsKey) ?? ""
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
@@ -98,18 +150,102 @@ final class UsageStore: ObservableObject {
 
     var activeAccount: Account? { accounts.first { $0.active } }
 
-    /// Short text for the menu bar: the active account's 5h and 7d percentages.
-    var menuBarText: String? {
-        guard let usage = activeAccount?.shownUsage else { return nil }
-        var parts: [String] = []
-        if let w = usage.fiveHour { parts.append("\(Int(w.pct.rounded()))%") }
-        if let w = usage.sevenDay { parts.append("\(Int(w.pct.rounded()))%") }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    struct MenuBarSegment: Equatable {
+        let provider: ServiceProvider
+        let label: String?
+        let text: String
+    }
+
+    /// Ordered icon+percentage segments for the menu bar built from `menuBarSources`.
+    ///
+    /// When only one service renders, uses spaced percentages (`"42% · 18%"`).
+    /// When two or more render side by side, uses compact percentages (`"42/18%"`).
+    var menuBarSegments: [MenuBarSegment] {
+        enum Entry {
+            case claude(account: Account, isActiveSource: Bool, pcts: [Double])
+            case chatgpt(pcts: [Double])
+            case gemini(pcts: [Double])
+        }
+
+        let byOrderKey = Dictionary(uniqueKeysWithValues: accounts.map { ($0.orderKey, $0) })
+        var entries: [Entry] = []
+        var seenClaudeKeys: Set<String> = []
+        var seenServices: Set<String> = []
+
+        func claudePcts(_ account: Account) -> [Double] {
+            guard let u = account.shownUsage else { return [] }
+            return [u.fiveHour?.pct, u.sevenDay?.pct].compactMap { $0 }
+        }
+
+        for source in menuBarSources {
+            if source == Self.claudeActiveSource {
+                guard let acc = activeAccount, !seenClaudeKeys.contains(acc.orderKey) else { continue }
+                let pcts = claudePcts(acc)
+                guard !pcts.isEmpty else { continue }
+                seenClaudeKeys.insert(acc.orderKey)
+                entries.append(.claude(account: acc, isActiveSource: true, pcts: pcts))
+            } else if source.hasPrefix("claude:") {
+                let key = String(source.dropFirst("claude:".count))
+                guard let acc = byOrderKey[key], !seenClaudeKeys.contains(acc.orderKey) else { continue }
+                let pcts = claudePcts(acc)
+                guard !pcts.isEmpty else { continue }
+                seenClaudeKeys.insert(acc.orderKey)
+                entries.append(.claude(account: acc, isActiveSource: false, pcts: pcts))
+            } else if source == Self.chatgptSource {
+                guard showChatGPT, !seenServices.contains(Self.chatgptSource),
+                      let pcts = chatgpt?.primaryWindowPcts, !pcts.isEmpty else { continue }
+                seenServices.insert(Self.chatgptSource)
+                entries.append(.chatgpt(pcts: pcts))
+            } else if source == Self.geminiSource {
+                guard showGemini, !seenServices.contains(Self.geminiSource),
+                      let usage = gemini, !usage.primaryWindowPcts.isEmpty else { continue }
+                seenServices.insert(Self.geminiSource)
+                entries.append(.gemini(pcts: usage.primaryWindowPcts))
+            }
+        }
+
+        guard !entries.isEmpty else { return [] }
+
+        func formatSpaced(_ pcts: [Double]) -> String {
+            pcts.map { "\(Int($0.rounded()))%" }.joined(separator: " · ")
+        }
+        func formatCompact(_ pcts: [Double]) -> String {
+            if pcts.count == 1 { return "\(Int(pcts[0].rounded()))%" }
+            return pcts.map { "\(Int($0.rounded()))" }.joined(separator: "/") + "%"
+        }
+
+        if entries.count == 1 {
+            switch entries[0] {
+            case let .claude(account, isActiveSource, pcts):
+                let label = (isActiveSource || accounts.count < 2) ? nil : account.shortMenuName
+                return [MenuBarSegment(provider: .claude, label: label, text: formatSpaced(pcts))]
+            case let .chatgpt(pcts):
+                return [MenuBarSegment(provider: .chatgpt, label: nil, text: formatSpaced(pcts))]
+            case let .gemini(pcts):
+                return [MenuBarSegment(provider: .gemini, label: nil, text: formatSpaced(pcts))]
+            }
+        }
+
+        let claudeCount = entries.reduce(0) { acc, e in
+            if case .claude = e { return acc + 1 }
+            return acc
+        }
+        return entries.map { entry in
+            switch entry {
+            case let .claude(account, isActiveSource, pcts):
+                let label = (isActiveSource && claudeCount == 1) ? nil : account.shortMenuName
+                return MenuBarSegment(provider: .claude, label: label, text: formatCompact(pcts))
+            case let .chatgpt(pcts):
+                return MenuBarSegment(provider: .chatgpt, label: nil, text: formatCompact(pcts))
+            case let .gemini(pcts):
+                return MenuBarSegment(provider: .gemini, label: nil, text: formatCompact(pcts))
+            }
+        }
     }
 
     // MARK: - Refresh
 
-    func refresh(forceChatGPT: Bool = false) {
+    func refresh(forceChatGPT: Bool = false, forceGemini: Bool = false) {
         guard !isLoading else { return }
         isLoading = true
         let wantChatGPT = showChatGPT && (
@@ -117,17 +253,28 @@ final class UsageStore: ObservableObject {
                 || lastChatGPTFetch == nil
                 || Date().timeIntervalSince(lastChatGPTFetch ?? .distantPast) >= chatgptInterval
         )
+        let wantGemini = showGemini && (
+            forceGemini
+                || lastGeminiFetch == nil
+                || Date().timeIntervalSince(lastGeminiFetch ?? .distantPast) >= geminiInterval
+        )
         Task.detached(priority: .utility) {
             let list = Result(catching: { try CswapCLI.listAccounts() })
             let gpt: Result<ChatGPTUsage, Error>? =
                 wantChatGPT ? Result(catching: { try CswapCLI.chatgptUsage() }) : nil
+            let gem: Result<GeminiUsage, Error>? =
+                wantGemini ? Result(catching: { try CswapCLI.geminiUsage() }) : nil
             await MainActor.run {
-                self.apply(list: list, chatgpt: gpt)
+                self.apply(list: list, chatgpt: gpt, gemini: gem)
             }
         }
     }
 
-    private func apply(list: Result<AccountList, Error>, chatgpt: Result<ChatGPTUsage, Error>?) {
+    private func apply(
+        list: Result<AccountList, Error>,
+        chatgpt: Result<ChatGPTUsage, Error>?,
+        gemini: Result<GeminiUsage, Error>?
+    ) {
         switch list {
         case .success(let result):
             accounts = result.accounts
@@ -146,6 +293,17 @@ final class UsageStore: ObservableObject {
             case .failure(let error):
                 self.chatgpt = nil
                 chatgptError = error.localizedDescription
+            }
+        }
+        if let gemini {
+            lastGeminiFetch = Date()
+            switch gemini {
+            case .success(let usage):
+                self.gemini = usage
+                geminiError = nil
+            case .failure(let error):
+                self.gemini = nil
+                geminiError = error.localizedDescription
             }
         }
         isLoading = false

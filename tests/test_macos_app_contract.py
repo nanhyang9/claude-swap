@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 from claude_swap import chatgpt_usage as cu
+from claude_swap import gemini_usage as gu
 from claude_swap.json_output import account_row, error_envelope
 from claude_swap.exceptions import ClaudeSwitchError
 
@@ -126,6 +127,97 @@ def test_chatgpt_json_matches_swift_chatgpt_usage():
     assert out["plan"] is None or isinstance(out["plan"], str)
 
 
+def test_gemini_json_matches_swift_gemini_usage():
+    payload = {
+        "buckets": [
+            {
+                "modelId": "gemini-2.5-pro",
+                "remainingFraction": 0.75,
+                "resetTime": "2026-12-08T12:00:00Z",
+                "tokenType": "REQUESTS",
+            },
+            {
+                "modelId": "gemini-2.5-flash",
+                "remainingFraction": 0.9,
+                "resetTime": "2026-12-08T12:00:00Z",
+            },
+        ]
+    }
+    auth = gu.GeminiAuth("tok", "alice@gmail.com", None, "keychain")
+    out = json.loads(
+        json.dumps(
+            gu.parse_quota(
+                payload, auth, plan="Google AI Pro", project_id="proj-1", now=1_000.5
+            ).to_json()
+        )
+    )
+    assert isinstance(out["buckets"], list)
+    assert len(out["buckets"]) == 2
+    for b in out["buckets"]:
+        assert isinstance(b["modelId"], str)
+        assert isinstance(b["label"], str)
+        assert _is_num(b["usedPercent"])
+        assert b["remainingFraction"] is None or _is_num(b["remainingFraction"])
+        assert b["resetsAt"] is None or _swift_parses(b["resetsAt"])
+        assert b["tokenType"] is None or isinstance(b["tokenType"], str)
+    assert out["email"] is None or isinstance(out["email"], str)
+    assert out["plan"] is None or isinstance(out["plan"], str)
+    assert out["projectId"] is None or isinstance(out["projectId"], str)
+
+
+def test_antigravity_json_matches_swift_gemini_usage():
+    payload = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": 0.72,
+                                "reset_time": "2026-12-14T14:30:46Z",
+                            },
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.02,
+                                "reset_time": "2026-12-08T03:12:31Z",
+                            },
+                        ],
+                    },
+                    {
+                        "name": "Claude and GPT models",
+                        "buckets": [
+                            {
+                                "id": "3p-5h",
+                                "window": "5h",
+                                "remaining_fraction": 1.0,
+                                "reset_time": "1970-01-01T00:00:00Z",
+                            }
+                        ],
+                    },
+                ]
+            },
+        },
+    }
+    out = json.loads(json.dumps(gu.parse_antigravity_usage(payload, now=1_000.5).to_json()))
+    assert out["provider"] == "antigravity"
+    assert len(out["buckets"]) == 3
+    for b in out["buckets"]:
+        assert isinstance(b["modelId"], str)
+        assert isinstance(b["label"], str)
+        assert isinstance(b["group"], str)
+        assert isinstance(b["window"], str)
+        assert _is_num(b["usedPercent"])
+        assert b["remainingFraction"] is None or _is_num(b["remainingFraction"])
+        assert b["resetsAt"] is None or _swift_parses(b["resetsAt"])
+    assert out["buckets"][2]["resetsAt"] is None
+
+
 def test_error_envelope_matches_swift_cli_error_envelope():
     env = error_envelope(ClaudeSwitchError("boom"))
     assert isinstance(env["error"]["message"], str)
@@ -138,7 +230,8 @@ def test_swift_models_declare_the_pinned_fields():
         "let number: Int", "let email: String", "let active: Bool",
         "let usageStatus: String", "let accounts: [Account]", "let pct: Double",
         "let label: String", "let usedPercent: Double", "let windows: [ChatGPTWindow]",
-        "let limits: [ChatGPTLimit]", "let message: String",
+        "let limits: [ChatGPTLimit]", "let modelId: String",
+        "let buckets: [GeminiBucket]", "let message: String",
     ):
         assert decl in swift, decl
 

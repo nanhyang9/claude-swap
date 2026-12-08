@@ -1,6 +1,7 @@
 import Foundation
 
-// Decodable mirrors of `cswap list --json` (schema v1) and `cswap chatgpt --json`.
+// Decodable mirrors of `cswap list --json` (schema v1), `cswap chatgpt --json`
+// and `cswap gemini --json`.
 // Every field the app does not strictly need is optional, so additive schema
 // changes on the Python side never break decoding.
 
@@ -55,6 +56,16 @@ struct Account: Decodable, Identifiable, Hashable {
     var displayName: String {
         if let alias, !alias.isEmpty { return alias }
         return email
+    }
+
+    /// Compact name for the menu bar (alias, or email local part truncated to 12 chars).
+    var shortMenuName: String {
+        if let alias, !alias.isEmpty { return alias }
+        let local = email.split(separator: "@", maxSplits: 1).first.map(String.init) ?? email
+        if local.count > 12 {
+            return String(local.prefix(11)) + "*"
+        }
+        return local
     }
 
     /// Decision-grade usage when present, else the last known reading.
@@ -136,6 +147,75 @@ struct ChatGPTUsage: Decodable, Hashable {
     let plan: String?
     let limits: [ChatGPTLimit]
     let credits: ChatGPTCredits?
+
+    /// Primary/secondary window percentages from the main limit group.
+    var primaryWindowPcts: [Double] {
+        guard let first = limits.first else { return [] }
+        return first.windows.prefix(2).map(\.usedPercent)
+    }
+}
+
+struct GeminiBucketGroup: Identifiable, Hashable {
+    let name: String
+    let buckets: [GeminiBucket]
+
+    var id: String { name }
+}
+
+struct GeminiBucket: Decodable, Hashable, Identifiable {
+    let modelId: String
+    let label: String
+    let usedPercent: Double
+    let remainingFraction: Double?
+    let resetsAt: String?
+    let tokenType: String?
+    let group: String?
+    let window: String?
+
+    var id: String { modelId }
+    var resetDate: Date? { resetsAt.flatMap(ISODate.parse) }
+}
+
+struct GeminiUsage: Decodable, Hashable {
+    let provider: String?
+    let email: String?
+    let plan: String?
+    let projectId: String?
+    let buckets: [GeminiBucket]
+
+    var isLegacyGemini: Bool { provider == "gemini" }
+    var displayTitle: String { isLegacyGemini ? "Gemini" : "Antigravity" }
+
+    /// Buckets grouped by Antigravity model group (empty for ungrouped legacy output).
+    var bucketGroups: [GeminiBucketGroup] {
+        guard buckets.contains(where: { $0.group != nil }) else { return [] }
+        var order: [String] = []
+        var byName: [String: [GeminiBucket]] = [:]
+        for bucket in buckets {
+            let name = bucket.group ?? "Quota"
+            if byName[name] == nil { order.append(name) }
+            byName[name, default: []].append(bucket)
+        }
+        return order.map { GeminiBucketGroup(name: $0, buckets: byName[$0] ?? []) }
+    }
+
+    /// Primary/secondary window percentages for the menu bar.
+    /// For Antigravity, uses the Gemini group's 5h/7d windows; for legacy
+    /// Gemini CLI output, falls back to the tightest per-model percentage.
+    var primaryWindowPcts: [Double] {
+        let groups = bucketGroups
+        if !groups.isEmpty {
+            let primary = groups.first { $0.name.localizedCaseInsensitiveContains("gemini") }
+                ?? groups[0]
+            return primary.buckets.prefix(2).map(\.usedPercent)
+        }
+        return tightestPct.map { [$0] } ?? []
+    }
+
+    /// Highest used percentage across all buckets.
+    var tightestPct: Double? {
+        buckets.map(\.usedPercent).max()
+    }
 }
 
 enum ISODate {

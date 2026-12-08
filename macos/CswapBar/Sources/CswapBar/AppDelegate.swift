@@ -37,13 +37,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// The menu bar shows only the active account's 5h · 7d percentages
-    /// (no icon), or "Claude" until the first reading arrives.
+    /// The menu bar shows each selected service's vector icon followed by its
+    /// usage percentages as a single template image (native Light/Dark tinting),
+    /// or the Claude icon alone until a reading arrives.
     private func updateStatusButton() {
         guard let button = statusItem?.button else { return }
-        button.image = nil
-        button.title = store.menuBarText ?? "Claude"
+        let segments = store.menuBarSegments
+        button.title = ""
         button.toolTip = "Claude Swap"
+
+        if segments.isEmpty {
+            button.image = ServiceProvider.claude.menuBarImage(size: 14)
+        } else {
+            button.image = ServiceProvider.menuBarCompositeImage(segments: segments)
+        }
     }
 
     /// Opening the app again (Finder, Spotlight) shows the panel.

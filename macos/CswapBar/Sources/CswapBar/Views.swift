@@ -110,7 +110,7 @@ struct ContentView: View {
             }
             HStack(spacing: 12) {
                 Button {
-                    store.refresh(forceChatGPT: true)
+                    store.refresh(forceChatGPT: true, forceGemini: true)
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -182,6 +182,9 @@ struct ContentView: View {
             }
             if store.showChatGPT {
                 ChatGPTCard(usage: store.chatgpt, error: store.chatgptError)
+            }
+            if store.showGemini {
+                GeminiCard(usage: store.gemini, error: store.geminiError)
             }
         }
     }
@@ -289,6 +292,7 @@ struct AccountCard: View {
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(.tertiary)
                     .help("Drag to reorder")
+                ProviderIconView(provider: .claude, size: 13)
                 Text(verbatim: account.displayName)
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.primary)
@@ -494,6 +498,7 @@ struct UsageBar: View {
     let label: String
     let pct: Double
     let reset: Date?
+    var labelWidth: CGFloat = 52
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -502,7 +507,7 @@ struct UsageBar: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .frame(width: 52, alignment: .leading)
+                    .frame(width: labelWidth, alignment: .leading)
                 BarTrack(pct: pct)
                 Text(verbatim: "\(Int(pct.rounded()))%")
                     .font(.system(size: 12, weight: .bold).monospacedDigit())
@@ -522,7 +527,7 @@ struct UsageBar: View {
                 }
                 .font(.system(size: 10))
                 .foregroundStyle(.secondary)
-                .padding(.leading, 60)
+                .padding(.leading, labelWidth + 8)
             }
         }
     }
@@ -537,6 +542,7 @@ struct ChatGPTCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
+                ProviderIconView(provider: .chatgpt, size: 14)
                 Text(verbatim: "ChatGPT")
                     .font(.system(size: 13, weight: .semibold))
                 if let plan = usage?.plan {
@@ -577,6 +583,75 @@ struct ChatGPTCard: View {
                         Text(verbatim: "Credits: unlimited").font(.system(size: 10)).foregroundStyle(.secondary)
                     } else if let balance = credits.balance, !balance.isEmpty {
                         Text(verbatim: "Credits: \(balance)").font(.system(size: 10)).foregroundStyle(.secondary)
+                    }
+                }
+            } else if let error {
+                Text(verbatim: error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text(verbatim: "Loading…")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .card()
+    }
+}
+
+// MARK: - Antigravity / Gemini
+
+struct GeminiCard: View {
+    let usage: GeminiUsage?
+    let error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                ProviderIconView(provider: .gemini, size: 14)
+                Text(verbatim: usage?.displayTitle ?? "Antigravity")
+                    .font(.system(size: 13, weight: .semibold))
+                if let plan = usage?.plan {
+                    Pill(text: plan.uppercased(), color: Theme.activeAccent)
+                }
+                Spacer()
+                if let email = usage?.email {
+                    Text(verbatim: email)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            if let usage {
+                if usage.buckets.isEmpty {
+                    Text(verbatim: "No quota buckets reported for this account.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                } else if !usage.bucketGroups.isEmpty {
+                    ForEach(usage.bucketGroups) { group in
+                        if usage.bucketGroups.count > 1 {
+                            Text(verbatim: group.name)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(group.buckets) { bucket in
+                            UsageBar(
+                                label: bucket.label,
+                                pct: bucket.usedPercent,
+                                reset: bucket.resetDate
+                            )
+                        }
+                    }
+                } else {
+                    ForEach(usage.buckets) { bucket in
+                        UsageBar(
+                            label: bucket.label,
+                            pct: bucket.usedPercent,
+                            reset: bucket.resetDate,
+                            labelWidth: 68
+                        )
                     }
                 }
             } else if let error {
@@ -789,13 +864,25 @@ struct SettingsPanel: View {
         VStack(alignment: .leading, spacing: 10) {
             StatusMessages()
             VStack(alignment: .leading, spacing: 8) {
-                Toggle("Show ChatGPT (Codex) usage", isOn: $store.showChatGPT)
+                Toggle(isOn: $store.showChatGPT) {
+                    HStack(spacing: 6) {
+                        ProviderIconView(provider: .chatgpt, size: 13)
+                        Text(verbatim: "Show ChatGPT (Codex) usage")
+                    }
+                }
+                Toggle(isOn: $store.showGemini) {
+                    HStack(spacing: 6) {
+                        ProviderIconView(provider: .gemini, size: 13)
+                        Text(verbatim: "Show Antigravity (Gemini) usage")
+                    }
+                }
                 Toggle("Launch at login", isOn: Binding(
                     get: { store.launchAtLogin },
                     set: { store.setLaunchAtLogin($0) }
                 ))
             }
             .card()
+            menuBarDisplayCard
             VStack(alignment: .leading, spacing: 6) {
                 SectionTitle(text: "claude-swap")
                 Text(verbatim: "Using: \(store.cswapDescription.isEmpty ? "…" : store.cswapDescription)")
@@ -813,12 +900,93 @@ struct SettingsPanel: View {
                 Spacer()
                 Button("Done") {
                     done()
-                    store.refresh(forceChatGPT: true)
+                    store.refresh(forceChatGPT: true, forceGemini: true)
                 }
                 .keyboardShortcut(.defaultAction)
             }
         }
         .onAppear { store.describeCswap() }
+    }
+
+    private func sourceBinding(_ key: String) -> Binding<Bool> {
+        Binding(
+            get: { store.isMenuBarSourceEnabled(key) },
+            set: { store.setMenuBarSource(key, enabled: $0) }
+        )
+    }
+
+    private var menuBarDisplayCard: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            SectionTitle(text: "Menu bar display")
+            Text(verbatim: "Choose which usage appears in the menu bar.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+
+            if store.orderedAccounts.count >= 2 {
+                let activeHint = store.activeAccount.map { " (\($0.shortMenuName))" } ?? ""
+                Toggle(isOn: sourceBinding(UsageStore.claudeActiveSource)) {
+                    HStack(spacing: 6) {
+                        ProviderIconView(provider: .claude, size: 13)
+                        Text(verbatim: "Claude — Active\(activeHint)")
+                    }
+                }
+                ForEach(store.orderedAccounts) { account in
+                    Toggle(isOn: sourceBinding(UsageStore.claudeAccountSource(account))) {
+                        HStack(spacing: 6) {
+                            ProviderIconView(provider: .claude, size: 13)
+                            Text(verbatim: "Claude — \(account.displayName)")
+                        }
+                    }
+                }
+            } else if let only = store.orderedAccounts.first {
+                Toggle(isOn: Binding(
+                    get: {
+                        store.isMenuBarSourceEnabled(UsageStore.claudeActiveSource)
+                            || store.isMenuBarSourceEnabled(UsageStore.claudeAccountSource(only))
+                    },
+                    set: { enabled in
+                        store.setMenuBarSource(UsageStore.claudeActiveSource, enabled: enabled)
+                        if !enabled {
+                            store.setMenuBarSource(UsageStore.claudeAccountSource(only), enabled: false)
+                        }
+                    }
+                )) {
+                    HStack(spacing: 6) {
+                        ProviderIconView(provider: .claude, size: 13)
+                        Text(verbatim: "Claude — \(only.displayName)")
+                    }
+                }
+            } else {
+                Toggle(isOn: sourceBinding(UsageStore.claudeActiveSource)) {
+                    HStack(spacing: 6) {
+                        ProviderIconView(provider: .claude, size: 13)
+                        Text(verbatim: "Claude — Active")
+                    }
+                }
+            }
+
+            if store.showChatGPT {
+                let gptLabel = store.chatgpt?.email.map { "ChatGPT (\($0))" } ?? "ChatGPT (Codex)"
+                Toggle(isOn: sourceBinding(UsageStore.chatgptSource)) {
+                    HStack(spacing: 6) {
+                        ProviderIconView(provider: .chatgpt, size: 13)
+                        Text(verbatim: gptLabel)
+                    }
+                }
+            }
+            if store.showGemini {
+                let base = store.gemini?.displayTitle ?? "Antigravity (Gemini)"
+                let gemLabel = store.gemini?.email.map { "\(base) (\($0))" } ?? base
+                Toggle(isOn: sourceBinding(UsageStore.geminiSource)) {
+                    HStack(spacing: 6) {
+                        ProviderIconView(provider: .gemini, size: 13)
+                        Text(verbatim: gemLabel)
+                    }
+                }
+            }
+        }
+        .font(.system(size: 12))
+        .card()
     }
 }
 

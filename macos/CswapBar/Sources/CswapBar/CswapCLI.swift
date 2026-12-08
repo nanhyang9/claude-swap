@@ -102,6 +102,10 @@ enum CswapCLI {
         try decode(ChatGPTUsage.self, from: runCswap(["chatgpt", "--json"], timeout: 30))
     }
 
+    static func geminiUsage() throws -> GeminiUsage {
+        try decode(GeminiUsage.self, from: runCswap(["gemini", "--json"], timeout: 30))
+    }
+
     static func switchTo(_ number: Int) throws {
         _ = try checked(runCswap(["switch", String(number), "--json"], timeout: 90))
     }
