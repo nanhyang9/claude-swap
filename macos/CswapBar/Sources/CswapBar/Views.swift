@@ -947,10 +947,23 @@ struct SettingsPanel: View {
             Text(verbatim: "Choose which usage appears in the menu bar. Drag the enabled rows to set their left-to-right order.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             ForEach(store.menuBarSettingsItems) { item in
                 menuBarRow(item)
             }
+
+            Text(verbatim: "Space between items (points)")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .padding(.top, 4)
+            Picker("Space between items", selection: $store.menuBarSpacing) {
+                ForEach(UsageStore.menuBarSpacingOptions, id: \.self) { points in
+                    Text(verbatim: "\(points)").tag(points)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
         }
         .onDrop(of: [UTType.text], isTargeted: nil) { _ in
             // A drop between or below the rows still ends the drag.

@@ -97,7 +97,8 @@ working on it is not something claude-swap is tested for.
 **Menu bar display** (Settings) chooses which accounts and services appear in
 the menu bar. For an enabled row, the 5h / 7d checkboxes hide a window (the last
 visible one stays on), and each Antigravity group gets its own row. Drag the
-enabled rows to change their left-to-right order.
+enabled rows to change their left-to-right order. The space between items can
+be set from 4 to 16 points (default 8).
 
 Only full Claude logins show usage: setup-tokens are inference-only (Claude
 Code itself reads usage only for tokens with the `user:profile` scope) and API

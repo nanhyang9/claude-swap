@@ -58,6 +58,15 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    /// Gap in points between neighboring items in the menu bar.
+    @Published var menuBarSpacing: Int {
+        didSet {
+            UserDefaults.standard.set(menuBarSpacing, forKey: Self.menuBarSpacingKey)
+        }
+    }
+
+    static let menuBarSpacingOptions = [4, 6, 8, 10, 12, 14, 16]
+
     @Published var cswapPath: String {
         didSet {
             UserDefaults.standard.set(cswapPath, forKey: CswapCLI.pathDefaultsKey)
@@ -149,6 +158,7 @@ final class UsageStore: ObservableObject {
     private static let showGeminiKey = "showGemini"
     private static let menuBarSourcesKey = "menuBarSources"
     private static let menuBarHiddenWindowsKey = "menuBarHiddenWindows"
+    private static let menuBarSpacingKey = "menuBarSpacing"
     private let refreshInterval: TimeInterval = 60
     private let chatgptInterval: TimeInterval = 300
     private let geminiInterval: TimeInterval = 300
@@ -166,6 +176,7 @@ final class UsageStore: ObservableObject {
             menuBarSources = Self.defaultMenuBarSources
         }
         menuBarHiddenWindows = defaults.stringArray(forKey: Self.menuBarHiddenWindowsKey) ?? []
+        menuBarSpacing = defaults.object(forKey: Self.menuBarSpacingKey) as? Int ?? 8
         cswapPath = defaults.string(forKey: CswapCLI.pathDefaultsKey) ?? ""
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in

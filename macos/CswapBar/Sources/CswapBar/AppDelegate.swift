@@ -49,7 +49,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if segments.isEmpty {
             button.image = ServiceProvider.claude.menuBarImage(size: 14)
         } else {
-            button.image = ServiceProvider.menuBarCompositeImage(segments: segments)
+            button.image = ServiceProvider.menuBarCompositeImage(
+                segments: segments, segmentGap: CGFloat(store.menuBarSpacing)
+            )
         }
     }
 

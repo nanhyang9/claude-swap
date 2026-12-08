@@ -61,10 +61,11 @@ enum ServiceProvider: CaseIterable, Hashable {
     /// Using a template `button.image` guarantees native macOS tinting across
     /// Light/Dark menu bars, vibrant wallpapers, inactive displays, and button
     /// highlight states, with pixel-accurate icon-to-digit alignment.
-    static func menuBarCompositeImage(segments: [UsageStore.MenuBarSegment]) -> NSImage {
+    static func menuBarCompositeImage(
+        segments: [UsageStore.MenuBarSegment], segmentGap: CGFloat
+    ) -> NSImage {
         let iconSize: CGFloat = 13.0
         let iconTextGap: CGFloat = 3.5
-        let segmentGap: CGFloat = 9.0
         let height: CGFloat = 18.0
         let font = NSFont.monospacedDigitSystemFont(ofSize: 13.0, weight: .medium)
         let attrs: [NSAttributedString.Key: Any] = [
