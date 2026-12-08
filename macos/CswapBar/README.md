@@ -94,6 +94,11 @@ working on it is not something claude-swap is tested for.
 - **Bars** are green under 50%, amber to 75%, orange to 90%, red above; each
   window shows the time left and the reset date and time.
 
+**Menu bar display** (Settings) chooses which accounts and services appear in
+the menu bar. For an enabled row, the 5h / 7d checkboxes hide a window (the last
+visible one stays on), and each Antigravity group gets its own row. Drag the
+enabled rows to change their left-to-right order.
+
 Only full Claude logins show usage: setup-tokens are inference-only (Claude
 Code itself reads usage only for tokens with the `user:profile` scope) and API
 keys have no plan quota. The app therefore adds accounts by signing in; tokens

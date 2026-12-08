@@ -858,6 +858,8 @@ struct SectionTitle: View {
 
 struct SettingsPanel: View {
     @EnvironmentObject private var store: UsageStore
+    /// Source key of the menu bar row being dragged, while a drag is in progress.
+    @State private var draggingSource: String?
     let done: () -> Void
 
     var body: some View {
@@ -905,7 +907,10 @@ struct SettingsPanel: View {
                 .keyboardShortcut(.defaultAction)
             }
         }
-        .onAppear { store.describeCswap() }
+        .onAppear {
+            store.describeCswap()
+            draggingSource = nil
+        }
     }
 
     private func sourceBinding(_ key: String) -> Binding<Bool> {
@@ -915,78 +920,105 @@ struct SettingsPanel: View {
         )
     }
 
+    /// With one Claude account the row is a single switch for both Claude keys.
+    private func sourceToggleBinding(for item: UsageStore.MenuBarItem) -> Binding<Bool> {
+        guard item.provider == .claude,
+              store.orderedAccounts.count == 1,
+              let only = store.orderedAccounts.first else {
+            return sourceBinding(item.key)
+        }
+        return Binding(
+            get: {
+                store.isMenuBarSourceEnabled(UsageStore.claudeActiveSource)
+                    || store.isMenuBarSourceEnabled(UsageStore.claudeAccountSource(only))
+            },
+            set: { enabled in
+                store.setMenuBarSource(UsageStore.claudeActiveSource, enabled: enabled)
+                if !enabled {
+                    store.setMenuBarSource(UsageStore.claudeAccountSource(only), enabled: false)
+                }
+            }
+        )
+    }
+
     private var menuBarDisplayCard: some View {
         VStack(alignment: .leading, spacing: 7) {
             SectionTitle(text: "Menu bar display")
-            Text(verbatim: "Choose which usage appears in the menu bar.")
+            Text(verbatim: "Choose which usage appears in the menu bar. Drag the enabled rows to set their left-to-right order.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
 
-            if store.orderedAccounts.count >= 2 {
-                let activeHint = store.activeAccount.map { " (\($0.shortMenuName))" } ?? ""
-                Toggle(isOn: sourceBinding(UsageStore.claudeActiveSource)) {
-                    HStack(spacing: 6) {
-                        ProviderIconView(provider: .claude, size: 13)
-                        Text(verbatim: "Claude — Active\(activeHint)")
-                    }
-                }
-                ForEach(store.orderedAccounts) { account in
-                    Toggle(isOn: sourceBinding(UsageStore.claudeAccountSource(account))) {
-                        HStack(spacing: 6) {
-                            ProviderIconView(provider: .claude, size: 13)
-                            Text(verbatim: "Claude — \(account.displayName)")
-                        }
-                    }
-                }
-            } else if let only = store.orderedAccounts.first {
-                Toggle(isOn: Binding(
-                    get: {
-                        store.isMenuBarSourceEnabled(UsageStore.claudeActiveSource)
-                            || store.isMenuBarSourceEnabled(UsageStore.claudeAccountSource(only))
-                    },
-                    set: { enabled in
-                        store.setMenuBarSource(UsageStore.claudeActiveSource, enabled: enabled)
-                        if !enabled {
-                            store.setMenuBarSource(UsageStore.claudeAccountSource(only), enabled: false)
-                        }
-                    }
-                )) {
-                    HStack(spacing: 6) {
-                        ProviderIconView(provider: .claude, size: 13)
-                        Text(verbatim: "Claude — \(only.displayName)")
-                    }
-                }
-            } else {
-                Toggle(isOn: sourceBinding(UsageStore.claudeActiveSource)) {
-                    HStack(spacing: 6) {
-                        ProviderIconView(provider: .claude, size: 13)
-                        Text(verbatim: "Claude — Active")
-                    }
-                }
+            ForEach(store.menuBarSettingsItems) { item in
+                menuBarRow(item)
             }
-
-            if store.showChatGPT {
-                let gptLabel = store.chatgpt?.email.map { "ChatGPT (\($0))" } ?? "ChatGPT (Codex)"
-                Toggle(isOn: sourceBinding(UsageStore.chatgptSource)) {
-                    HStack(spacing: 6) {
-                        ProviderIconView(provider: .chatgpt, size: 13)
-                        Text(verbatim: gptLabel)
-                    }
-                }
-            }
-            if store.showGemini {
-                let base = store.gemini?.displayTitle ?? "Antigravity (Gemini)"
-                let gemLabel = store.gemini?.email.map { "\(base) (\($0))" } ?? base
-                Toggle(isOn: sourceBinding(UsageStore.geminiSource)) {
-                    HStack(spacing: 6) {
-                        ProviderIconView(provider: .gemini, size: 13)
-                        Text(verbatim: gemLabel)
-                    }
-                }
-            }
+        }
+        .onDrop(of: [UTType.text], isTargeted: nil) { _ in
+            // A drop between or below the rows still ends the drag.
+            draggingSource = nil
+            return true
         }
         .font(.system(size: 12))
         .card()
+    }
+
+    private func menuBarRow(_ item: UsageStore.MenuBarItem) -> some View {
+        let enabled = store.isMenuBarSourceEnabled(item.key)
+        let content = HStack(spacing: 6) {
+            // Hidden rather than removed on disabled rows, so checkboxes line up.
+            Image(systemName: "line.3.horizontal")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .help("Drag to reorder")
+                .opacity(enabled ? 1 : 0)
+            Toggle(isOn: sourceToggleBinding(for: item)) {
+                HStack(spacing: 6) {
+                    ProviderIconView(provider: item.provider, size: 13)
+                    Text(verbatim: item.title)
+                }
+            }
+            Spacer(minLength: 4)
+            if enabled && !item.windowNames.isEmpty {
+                windowToggles(for: item)
+            }
+        }
+        return Group {
+            if enabled {
+                content.onDrag {
+                    draggingSource = item.key
+                    return NSItemProvider(object: item.key as NSString)
+                }
+            } else {
+                content
+            }
+        }
+        .opacity(draggingSource == item.key ? 0.45 : 1)
+        .onDrop(
+            of: [UTType.text],
+            delegate: CardDropDelegate(
+                target: item.key,
+                dragging: $draggingSource,
+                move: { store.moveMenuBarSource($0, to: $1) }
+            )
+        )
+    }
+
+    private func windowToggles(for item: UsageStore.MenuBarItem) -> some View {
+        let visibleCount = item.windowNames.filter {
+            store.isWindowVisible(item.key, $0)
+        }.count
+        return HStack(spacing: 6) {
+            ForEach(Array(item.windowNames.enumerated()), id: \.offset) { _, name in
+                Toggle(name, isOn: Binding(
+                    get: { store.isWindowVisible(item.key, name) },
+                    set: { store.setWindowVisible(item.key, name, visible: $0) }
+                ))
+                .toggleStyle(.checkbox)
+                .controlSize(.mini)
+                .font(.system(size: 10))
+                // The last visible window can't be turned off.
+                .disabled(store.isWindowVisible(item.key, name) && visibleCount <= 1)
+            }
+        }
     }
 }
 

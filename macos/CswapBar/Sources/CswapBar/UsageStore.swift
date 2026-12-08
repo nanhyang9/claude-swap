@@ -39,11 +39,22 @@ final class UsageStore: ObservableObject {
     }
 
     /// Ordered list of accounts/services shown in the menu bar:
-    /// `"claude:active"`, `"claude:<orderKey>"`, `"chatgpt"`, `"gemini"`.
+    /// `"claude:active"`, `"claude:<orderKey>"`, `"chatgpt"`, `"gemini"`, and
+    /// `"gemini:<group name>"` for Antigravity groups other than the primary.
     /// Services with 2+ accounts default to their active account (`"claude:active"`).
+    /// The order is also the menu bar's left-to-right order.
     @Published var menuBarSources: [String] {
         didSet {
             UserDefaults.standard.set(menuBarSources, forKey: Self.menuBarSourcesKey)
+        }
+    }
+
+    /// Windows hidden per source, stored as `"<source>#<window name>"` tokens.
+    /// Tokens are only composed and compared, never parsed; nothing hidden
+    /// means every window is shown, so existing menu bars are unchanged.
+    @Published var menuBarHiddenWindows: [String] {
+        didSet {
+            UserDefaults.standard.set(menuBarHiddenWindows, forKey: Self.menuBarHiddenWindowsKey)
         }
     }
 
@@ -99,6 +110,18 @@ final class UsageStore: ObservableObject {
         UserDefaults.standard.set(accountOrder, forKey: "accountOrder")
     }
 
+    /// Move a menu bar source in front of `target`, keeping every other key
+    /// (including keys that are not on screen right now) in the list.
+    func moveMenuBarSource(_ dragged: String, to target: String) {
+        guard dragged != target else { return }
+        var keys = menuBarSources
+        guard let from = keys.firstIndex(of: dragged),
+              let to = keys.firstIndex(of: target) else { return }
+        keys.remove(at: from)
+        keys.insert(dragged, at: to)
+        menuBarSources = keys
+    }
+
     static let claudeActiveSource = "claude:active"
     static let chatgptSource = "chatgpt"
     static let geminiSource = "gemini"
@@ -125,6 +148,7 @@ final class UsageStore: ObservableObject {
     private static let showChatGPTKey = "showChatGPT"
     private static let showGeminiKey = "showGemini"
     private static let menuBarSourcesKey = "menuBarSources"
+    private static let menuBarHiddenWindowsKey = "menuBarHiddenWindows"
     private let refreshInterval: TimeInterval = 60
     private let chatgptInterval: TimeInterval = 300
     private let geminiInterval: TimeInterval = 300
@@ -141,6 +165,7 @@ final class UsageStore: ObservableObject {
         } else {
             menuBarSources = Self.defaultMenuBarSources
         }
+        menuBarHiddenWindows = defaults.stringArray(forKey: Self.menuBarHiddenWindowsKey) ?? []
         cswapPath = defaults.string(forKey: CswapCLI.pathDefaultsKey) ?? ""
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
@@ -156,52 +181,301 @@ final class UsageStore: ObservableObject {
         let text: String
     }
 
+    /// One row the Settings panel and the menu bar both render. Building it
+    /// once keeps both places on the same definition: source key, provider,
+    /// title, and the per-window values.
+    struct MenuBarItem: Identifiable {
+        struct Window: Hashable {
+            let name: String
+            let pct: Double
+        }
+
+        let key: String
+        /// Deduplicates the menu bar (both Claude keys of one account share it).
+        let identity: String
+        let provider: ServiceProvider
+        let title: String
+        let windows: [Window]
+        /// Window names offered in Settings; empty for legacy Gemini output.
+        let windowNames: [String]
+        /// Fixed menu bar label for non-primary Antigravity groups.
+        let label: String?
+        let claudeAccount: Account?
+        let isActiveClaudeSource: Bool
+
+        var id: String { key }
+    }
+
+    /// Settings rows: enabled items first in menu bar order, disabled below.
+    var menuBarSettingsItems: [MenuBarItem] {
+        let items = definedMenuBarItems
+        let rank = Dictionary(
+            menuBarSources.enumerated().map { ($1, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let enabled = items.filter { rank[$0.key] != nil }
+            .sorted { (rank[$0.key] ?? 0) < (rank[$1.key] ?? 0) }
+        let disabled = items.filter { rank[$0.key] == nil }
+        return enabled + disabled
+    }
+
+    private var definedMenuBarItems: [MenuBarItem] {
+        var items: [MenuBarItem] = []
+        let ordered = orderedAccounts
+
+        if ordered.count >= 2 {
+            let hint = activeAccount.map { " (\($0.shortMenuName))" } ?? ""
+            items.append(claudeItem(
+                key: Self.claudeActiveSource,
+                account: activeAccount,
+                title: "Claude — Active\(hint)",
+                isActiveSource: true
+            ))
+            for account in ordered {
+                items.append(claudeItem(
+                    key: Self.claudeAccountSource(account),
+                    account: account,
+                    title: "Claude — \(account.displayName)",
+                    isActiveSource: false
+                ))
+            }
+        } else if let only = ordered.first {
+            let key = enabledClaudeKey(for: only)
+            items.append(claudeItem(
+                key: key,
+                account: only,
+                title: "Claude — \(only.displayName)",
+                isActiveSource: key == Self.claudeActiveSource
+            ))
+        } else {
+            items.append(claudeItem(
+                key: Self.claudeActiveSource,
+                account: nil,
+                title: "Claude — Active",
+                isActiveSource: true
+            ))
+        }
+
+        if showChatGPT {
+            items.append(chatgptItem(key: Self.chatgptSource))
+        }
+
+        if showGemini {
+            if let usage = gemini {
+                if let primary = usage.primaryBucketGroup {
+                    items.append(geminiItem(
+                        key: Self.geminiSource, usage: usage, group: primary, isPrimary: true
+                    ))
+                    for group in usage.bucketGroups where group.name != primary.name {
+                        items.append(geminiItem(
+                            key: "gemini:\(group.name)",
+                            usage: usage,
+                            group: group,
+                            isPrimary: false
+                        ))
+                    }
+                } else {
+                    items.append(geminiItem(
+                        key: Self.geminiSource, usage: usage, group: nil, isPrimary: true
+                    ))
+                }
+            } else {
+                items.append(MenuBarItem(
+                    key: Self.geminiSource,
+                    identity: Self.geminiSource,
+                    provider: .gemini,
+                    title: "Antigravity (Gemini)",
+                    windows: [],
+                    windowNames: ["5h", "7d"],
+                    label: nil,
+                    claudeAccount: nil,
+                    isActiveClaudeSource: false
+                ))
+            }
+        }
+
+        return items
+    }
+
+    /// With one account, the single row follows whichever Claude key is on
+    /// first in the menu bar (that is the key the segment will use).
+    private func enabledClaudeKey(for account: Account) -> String {
+        let keys = [Self.claudeActiveSource, Self.claudeAccountSource(account)]
+        return menuBarSources.first { keys.contains($0) } ?? Self.claudeActiveSource
+    }
+
+    private func claudeItem(
+        key: String, account: Account?, title: String, isActiveSource: Bool
+    ) -> MenuBarItem {
+        var windows: [MenuBarItem.Window] = []
+        if let fiveHour = account?.shownUsage?.fiveHour {
+            windows.append(MenuBarItem.Window(name: "5h", pct: fiveHour.pct))
+        }
+        if let sevenDay = account?.shownUsage?.sevenDay {
+            windows.append(MenuBarItem.Window(name: "7d", pct: sevenDay.pct))
+        }
+        return MenuBarItem(
+            key: key,
+            identity: account?.orderKey ?? key,
+            provider: .claude,
+            title: title,
+            windows: windows,
+            windowNames: ["5h", "7d"],
+            label: nil,
+            claudeAccount: account,
+            isActiveClaudeSource: isActiveSource
+        )
+    }
+
+    private func chatgptItem(key: String) -> MenuBarItem {
+        var windows: [MenuBarItem.Window] = []
+        if let limit = chatgpt?.limits.first {
+            windows = limit.windows.prefix(2).map {
+                MenuBarItem.Window(name: $0.label, pct: $0.usedPercent)
+            }
+        }
+        return MenuBarItem(
+            key: key,
+            identity: Self.chatgptSource,
+            provider: .chatgpt,
+            title: chatgpt?.email.map { "ChatGPT (\($0))" } ?? "ChatGPT (Codex)",
+            windows: windows,
+            windowNames: windows.isEmpty ? ["5h", "7d"] : windows.map(\.name),
+            label: nil,
+            claudeAccount: nil,
+            isActiveClaudeSource: false
+        )
+    }
+
+    private func geminiItem(
+        key: String, usage: GeminiUsage, group: GeminiBucketGroup?, isPrimary: Bool
+    ) -> MenuBarItem {
+        let email = usage.email.map { " (\($0))" } ?? ""
+        let windows: [MenuBarItem.Window]
+        let windowNames: [String]
+        let title: String
+        let label: String?
+
+        if let group {
+            windows = group.buckets.prefix(2).map {
+                MenuBarItem.Window(name: $0.label, pct: $0.usedPercent)
+            }
+            windowNames = windows.isEmpty ? ["5h", "7d"] : windows.map(\.name)
+            title = "Antigravity — \(group.name)\(email)"
+            label = isPrimary ? nil : (
+                group.name.localizedCaseInsensitiveContains("claude")
+                    ? "C·GPT"
+                    : String(group.name.prefix(8))
+            )
+        } else {
+            // Legacy Gemini CLI output: one tightest value, no window choice.
+            windows = usage.tightestPct.map {
+                [MenuBarItem.Window(name: "quota", pct: $0)]
+            } ?? []
+            windowNames = []
+            title = "\(usage.displayTitle)\(email)"
+            label = nil
+        }
+
+        return MenuBarItem(
+            key: key,
+            identity: key,
+            provider: .gemini,
+            title: title,
+            windows: windows,
+            windowNames: windowNames,
+            label: label,
+            claudeAccount: nil,
+            isActiveClaudeSource: false
+        )
+    }
+
+    /// Resolve one `menuBarSources` key to the item it shows right now.
+    private func menuBarItem(for source: String) -> MenuBarItem? {
+        if source == Self.claudeActiveSource {
+            guard let account = activeAccount else { return nil }
+            return claudeItem(
+                key: source,
+                account: account,
+                title: "Claude — Active (\(account.shortMenuName))",
+                isActiveSource: true
+            )
+        }
+        if source.hasPrefix("claude:") {
+            let orderKey = String(source.dropFirst("claude:".count))
+            guard let account = accounts.first(where: { $0.orderKey == orderKey }) else { return nil }
+            return claudeItem(
+                key: source,
+                account: account,
+                title: "Claude — \(account.displayName)",
+                isActiveSource: false
+            )
+        }
+        if source == Self.chatgptSource {
+            guard showChatGPT else { return nil }
+            return chatgptItem(key: source)
+        }
+        if source == Self.geminiSource {
+            guard showGemini, let usage = gemini else { return nil }
+            return geminiItem(
+                key: source, usage: usage, group: usage.primaryBucketGroup, isPrimary: true
+            )
+        }
+        if source.hasPrefix("gemini:") {
+            guard showGemini, let usage = gemini else { return nil }
+            let name = String(source.dropFirst("gemini:".count))
+            guard let group = usage.bucketGroups.first(where: { $0.name == name }) else { return nil }
+            return geminiItem(key: source, usage: usage, group: group, isPrimary: false)
+        }
+        return nil
+    }
+
+    private static func hiddenWindowToken(_ source: String, _ name: String) -> String {
+        "\(source)#\(name)"
+    }
+
+    func isWindowVisible(_ source: String, _ name: String) -> Bool {
+        !menuBarHiddenWindows.contains(Self.hiddenWindowToken(source, name))
+    }
+
+    func setWindowVisible(_ source: String, _ name: String, visible: Bool) {
+        let token = Self.hiddenWindowToken(source, name)
+        if visible {
+            menuBarHiddenWindows.removeAll { $0 == token }
+        } else if !menuBarHiddenWindows.contains(token) {
+            menuBarHiddenWindows.append(token)
+        }
+    }
+
+    private func visiblePcts(for item: MenuBarItem) -> [Double] {
+        item.windows
+            .filter { item.windowNames.isEmpty || isWindowVisible(item.key, $0.name) }
+            .map(\.pct)
+    }
+
     /// Ordered icon+percentage segments for the menu bar built from `menuBarSources`.
     ///
     /// When only one service renders, uses spaced percentages (`"42% · 18%"`).
     /// When two or more render side by side, uses compact percentages (`"42/18%"`).
     var menuBarSegments: [MenuBarSegment] {
-        enum Entry {
-            case claude(account: Account, isActiveSource: Bool, pcts: [Double])
-            case chatgpt(pcts: [Double])
-            case gemini(pcts: [Double])
+        struct Entry {
+            let item: MenuBarItem
+            let pcts: [Double]
         }
 
-        let byOrderKey = Dictionary(uniqueKeysWithValues: accounts.map { ($0.orderKey, $0) })
         var entries: [Entry] = []
-        var seenClaudeKeys: Set<String> = []
-        var seenServices: Set<String> = []
-
-        func claudePcts(_ account: Account) -> [Double] {
-            guard let u = account.shownUsage else { return [] }
-            return [u.fiveHour?.pct, u.sevenDay?.pct].compactMap { $0 }
-        }
+        var seenIdentities: Set<String> = []
 
         for source in menuBarSources {
-            if source == Self.claudeActiveSource {
-                guard let acc = activeAccount, !seenClaudeKeys.contains(acc.orderKey) else { continue }
-                let pcts = claudePcts(acc)
-                guard !pcts.isEmpty else { continue }
-                seenClaudeKeys.insert(acc.orderKey)
-                entries.append(.claude(account: acc, isActiveSource: true, pcts: pcts))
-            } else if source.hasPrefix("claude:") {
-                let key = String(source.dropFirst("claude:".count))
-                guard let acc = byOrderKey[key], !seenClaudeKeys.contains(acc.orderKey) else { continue }
-                let pcts = claudePcts(acc)
-                guard !pcts.isEmpty else { continue }
-                seenClaudeKeys.insert(acc.orderKey)
-                entries.append(.claude(account: acc, isActiveSource: false, pcts: pcts))
-            } else if source == Self.chatgptSource {
-                guard showChatGPT, !seenServices.contains(Self.chatgptSource),
-                      let pcts = chatgpt?.primaryWindowPcts, !pcts.isEmpty else { continue }
-                seenServices.insert(Self.chatgptSource)
-                entries.append(.chatgpt(pcts: pcts))
-            } else if source == Self.geminiSource {
-                guard showGemini, !seenServices.contains(Self.geminiSource),
-                      let usage = gemini, !usage.primaryWindowPcts.isEmpty else { continue }
-                seenServices.insert(Self.geminiSource)
-                entries.append(.gemini(pcts: usage.primaryWindowPcts))
-            }
+            guard let item = menuBarItem(for: source) else { continue }
+            // The first enabled key for an identity (for example both Claude
+            // keys of one account) decides the windows, even when it hides
+            // every one of them.
+            guard !seenIdentities.contains(item.identity) else { continue }
+            seenIdentities.insert(item.identity)
+            let pcts = visiblePcts(for: item)
+            guard !pcts.isEmpty else { continue }
+            entries.append(Entry(item: item, pcts: pcts))
         }
 
         guard !entries.isEmpty else { return [] }
@@ -214,32 +488,28 @@ final class UsageStore: ObservableObject {
             return pcts.map { "\(Int($0.rounded()))" }.joined(separator: "/") + "%"
         }
 
-        if entries.count == 1 {
-            switch entries[0] {
-            case let .claude(account, isActiveSource, pcts):
-                let label = (isActiveSource || accounts.count < 2) ? nil : account.shortMenuName
-                return [MenuBarSegment(provider: .claude, label: label, text: formatSpaced(pcts))]
-            case let .chatgpt(pcts):
-                return [MenuBarSegment(provider: .chatgpt, label: nil, text: formatSpaced(pcts))]
-            case let .gemini(pcts):
-                return [MenuBarSegment(provider: .gemini, label: nil, text: formatSpaced(pcts))]
-            }
-        }
+        let single = entries.count == 1
+        let claudeCount = entries.filter { $0.item.provider == .claude }.count
 
-        let claudeCount = entries.reduce(0) { acc, e in
-            if case .claude = e { return acc + 1 }
-            return acc
-        }
         return entries.map { entry in
-            switch entry {
-            case let .claude(account, isActiveSource, pcts):
-                let label = (isActiveSource && claudeCount == 1) ? nil : account.shortMenuName
-                return MenuBarSegment(provider: .claude, label: label, text: formatCompact(pcts))
-            case let .chatgpt(pcts):
-                return MenuBarSegment(provider: .chatgpt, label: nil, text: formatCompact(pcts))
-            case let .gemini(pcts):
-                return MenuBarSegment(provider: .gemini, label: nil, text: formatCompact(pcts))
+            let item = entry.item
+            let label: String?
+            if item.provider == .claude, let account = item.claudeAccount {
+                if single {
+                    label = (item.isActiveClaudeSource || accounts.count < 2)
+                        ? nil : account.shortMenuName
+                } else {
+                    label = (item.isActiveClaudeSource && claudeCount == 1)
+                        ? nil : account.shortMenuName
+                }
+            } else {
+                label = item.label
             }
+            return MenuBarSegment(
+                provider: item.provider,
+                label: label,
+                text: single ? formatSpaced(entry.pcts) : formatCompact(entry.pcts)
+            )
         }
     }
 

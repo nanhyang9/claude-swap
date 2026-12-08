@@ -147,12 +147,6 @@ struct ChatGPTUsage: Decodable, Hashable {
     let plan: String?
     let limits: [ChatGPTLimit]
     let credits: ChatGPTCredits?
-
-    /// Primary/secondary window percentages from the main limit group.
-    var primaryWindowPcts: [Double] {
-        guard let first = limits.first else { return [] }
-        return first.windows.prefix(2).map(\.usedPercent)
-    }
 }
 
 struct GeminiBucketGroup: Identifiable, Hashable {
@@ -199,17 +193,12 @@ struct GeminiUsage: Decodable, Hashable {
         return order.map { GeminiBucketGroup(name: $0, buckets: byName[$0] ?? []) }
     }
 
-    /// Primary/secondary window percentages for the menu bar.
-    /// For Antigravity, uses the Gemini group's 5h/7d windows; for legacy
-    /// Gemini CLI output, falls back to the tightest per-model percentage.
-    var primaryWindowPcts: [Double] {
+    /// The group the plain `"gemini"` menu bar source means: the first group
+    /// whose name mentions Gemini, else the first group (nil for legacy output).
+    var primaryBucketGroup: GeminiBucketGroup? {
         let groups = bucketGroups
-        if !groups.isEmpty {
-            let primary = groups.first { $0.name.localizedCaseInsensitiveContains("gemini") }
-                ?? groups[0]
-            return primary.buckets.prefix(2).map(\.usedPercent)
-        }
-        return tightestPct.map { [$0] } ?? []
+        guard !groups.isEmpty else { return nil }
+        return groups.first { $0.name.localizedCaseInsensitiveContains("gemini") } ?? groups[0]
     }
 
     /// Highest used percentage across all buckets.
