@@ -24,7 +24,7 @@ import re
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -37,6 +37,7 @@ ICON = "⇄"
 REFRESH_CHOICES: tuple[int, ...] = (30, 60, 300)
 AUTO_THRESHOLD_CHOICES: tuple[int, ...] = (80, 90, 95, 98)
 TITLE_PCT_CHOICES: tuple[str, ...] = ("off", "5h", "7d", "both")
+DEFAULT_TITLE_SOURCES: tuple[str, ...] = ("claude:active", "chatgpt", "gemini")
 SWITCH_HISTORY_LIMIT = 10
 NOTIFICATION_BUNDLE_ID = "com.claude-swap.menubar"
 
@@ -104,6 +105,13 @@ class MenuBarSettings:
     # ChatGPT (Codex) plan usage, read from ~/.codex/auth.json. Only shown when
     # a Codex login exists; the section stays out of the menu otherwise.
     show_chatgpt: bool = True
+    # Antigravity (Gemini) plan quota, read via `agy usage --json` (or legacy
+    # Gemini CLI credentials). Only shown when Antigravity / Gemini is available.
+    show_gemini: bool = True
+    # Ordered list of sources to display in the menu bar title:
+    # "claude:active", "claude:<email>", "chatgpt", "gemini".
+    # Multi-account services (Claude) default to "claude:active".
+    title_sources: list[str] = field(default_factory=lambda: list(DEFAULT_TITLE_SOURCES))
 
     @classmethod
     def load(cls, path: Path) -> "MenuBarSettings":
@@ -122,8 +130,17 @@ class MenuBarSettings:
             return defaults
         kwargs = {}
         for f in fields(cls):
-            if f.name in raw and isinstance(raw[f.name], type(getattr(defaults, f.name))):
-                kwargs[f.name] = raw[f.name]
+            if f.name not in raw:
+                continue
+            val = raw[f.name]
+            default_val = getattr(defaults, f.name)
+            if isinstance(default_val, list):
+                if isinstance(val, list) and all(isinstance(x, str) for x in val):
+                    kwargs[f.name] = list(val)
+            elif isinstance(val, type(default_val)) and not (
+                isinstance(val, bool) and not isinstance(default_val, bool)
+            ):
+                kwargs[f.name] = val
         return cls(**kwargs)
 
     def save(self, path: Path) -> None:
@@ -132,9 +149,10 @@ class MenuBarSettings:
         path.write_text(json.dumps(asdict(self), indent=2), encoding="utf-8")
 
 
-# ChatGPT usage changes slowly and is a separate service: fetch it at most this
-# often, independent of the Claude refresh interval.
+# ChatGPT and Gemini usage change slowly and are separate services: fetch them
+# at most this often, independent of the Claude refresh interval.
 CHATGPT_REFRESH_S = 300
+GEMINI_REFRESH_S = 300
 
 
 def chatgpt_menu_lines(result) -> list[str]:
@@ -172,6 +190,71 @@ def fetch_chatgpt_for_menu(home: Path | None = None):
     try:
         return get_chatgpt_usage(base)
     except ChatGPTUsageError as e:
+        text = str(e)
+        return text if len(text) <= 90 else text[:87] + "…"
+
+
+def gemini_menu_lines(result) -> list[str]:
+    """Menu rows for the Antigravity / Gemini section.
+
+    ``result`` is a :class:`~claude_swap.gemini_usage.GeminiUsage`, an error
+    message string, or ``None`` (neither Antigravity nor Gemini CLI available).
+    """
+    if result is None:
+        return []
+    if isinstance(result, str):
+        label = "Antigravity" if "antigravity" in result.lower() or "agy" in result.lower() else "Gemini"
+        return [label, f"  {result}"]
+    from claude_swap.gemini_usage import format_usage_lines
+
+    heading = "Antigravity" if getattr(result, "provider", None) == "antigravity" else "Gemini"
+    plan = f" [{result.plan}]" if result.plan else ""
+    if result.email:
+        header = f"{heading} · {result.email}{plan}"
+    elif heading == "Antigravity":
+        header = f"{heading}{plan}"
+    else:
+        header = f"Gemini · Gemini{plan}"
+    return [header, *(f"  {line}" for line in format_usage_lines(result))]
+
+
+def fetch_gemini_for_menu(home: Path | None = None, *, keychain_reader=None, agy_path=None):
+    """The Antigravity / Gemini section's data: usage, a short error string, or None.
+
+    Uses Antigravity CLI (``agy usage --json``) when ``agy`` is installed and no
+    explicit legacy ``home`` directory was requested. Returns ``None`` (hide the
+    section) when neither ``agy`` nor legacy Gemini CLI credentials exist.
+    """
+    from claude_swap.gemini_usage import (
+        GeminiUsageError,
+        _read_macos_keychain,
+        find_agy,
+        gemini_home,
+        get_antigravity_usage,
+        get_gemini_usage,
+    )
+
+    if agy_path is not None or (home is None and keychain_reader is None and find_agy() is not None):
+        try:
+            return get_antigravity_usage(agy_path=agy_path)
+        except GeminiUsageError as e:
+            text = str(e)
+            return text if len(text) <= 90 else text[:87] + "…"
+
+    base = home or gemini_home()
+    has_file = (base / "oauth_creds.json").exists() or (base / "gemini-credentials.json").exists()
+    reader = keychain_reader if keychain_reader is not None else (
+        _read_macos_keychain if home is None else None
+    )
+    kc_blob = reader() if reader is not None else None
+    if not has_file and not kc_blob:
+        return None
+    try:
+        return get_gemini_usage(
+            base,
+            keychain_reader=(lambda: kc_blob) if kc_blob is not None else (lambda: None),
+        )
+    except GeminiUsageError as e:
         text = str(e)
         return text if len(text) <= 90 else text[:87] + "…"
 
@@ -361,41 +444,227 @@ def _local_part(email: str, limit: int = 12) -> str:
     return local
 
 
+def _claude_title_pcts(
+    usage: dict | str | None, settings: MenuBarSettings, now: float
+) -> tuple[list[float], list[tuple[str, float]]]:
+    """Return ``(window_pcts, scoped_pairs)`` for a Claude account."""
+    pcts: list[float] = []
+    if settings.title_pct in ("5h", "both"):
+        p = _window_pct(usage, "five_hour")
+        if p is not None:
+            pcts.append(p)
+    if settings.title_pct in ("7d", "both"):
+        seven = usage.get("seven_day") if isinstance(usage, dict) else None
+        seven = _rolled_weekly_window(seven, now)  # reflect a passed weekly reset
+        p = seven["pct"] if isinstance(seven, dict) and isinstance(seven.get("pct"), (int, float)) else None
+        if p is not None:
+            pcts.append(float(p))
+    scoped: list[tuple[str, float]] = []
+    if settings.title_scoped and isinstance(usage, dict):
+        for window in usage.get("scoped") or []:
+            window = _rolled_weekly_window(window, now)
+            if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)) and window.get("name"):
+                scoped.append((str(window["name"]), float(window["pct"])))
+    return pcts, scoped
+
+
+def _chatgpt_title_pcts(chatgpt, settings: MenuBarSettings) -> list[float]:
+    """Return window percentages for a ``ChatGPTUsage`` object."""
+    if chatgpt is None or isinstance(chatgpt, str) or settings.title_pct == "off":
+        return []
+    limits = getattr(chatgpt, "limits", None) or []
+    if not limits:
+        return []
+    windows = getattr(limits[0], "windows", None) or []
+    if not windows:
+        return []
+    if settings.title_pct == "5h":
+        return [float(windows[0].used_percent)]
+    if settings.title_pct == "7d":
+        target = windows[1] if len(windows) > 1 else windows[0]
+        return [float(target.used_percent)]
+    return [float(w.used_percent) for w in windows[:2]]
+
+
+def _gemini_title_pcts(gemini, settings: MenuBarSettings) -> list[float]:
+    """Return window percentages for an Antigravity / ``GeminiUsage`` object."""
+    if gemini is None or isinstance(gemini, str) or settings.title_pct == "off":
+        return []
+    buckets = getattr(gemini, "buckets", None) or []
+    if not buckets:
+        return []
+    from claude_swap.gemini_usage import grouped_buckets
+
+    groups = grouped_buckets(gemini)
+    if groups:
+        chosen = next(
+            (bs for name, bs in groups if "gemini" in name.lower()),
+            groups[0][1],
+        )
+        if not chosen:
+            return []
+        if settings.title_pct == "5h":
+            return [float(chosen[0].used_percent)]
+        if settings.title_pct == "7d":
+            target = chosen[1] if len(chosen) > 1 else chosen[0]
+            return [float(target.used_percent)]
+        return [float(b.used_percent) for b in chosen[:2]]
+    return [max(float(b.used_percent) for b in buckets)]
+
+
+def _gemini_title_prefix(gemini) -> str:
+    return "AGY" if getattr(gemini, "provider", None) == "antigravity" else "G"
+
+
+def _compact_pcts(pcts: list[float]) -> str:
+    if not pcts:
+        return ""
+    if len(pcts) == 1:
+        return f"{pcts[0]:.0f}%"
+    return "/".join(f"{p:.0f}" for p in pcts) + "%"
+
+
 def format_title(
     active_email: str | None,
     active_usage: dict | str | None,
     settings: MenuBarSettings,
     now: float | None = None,
     alias: str | None = None,
+    *,
+    accounts: list | None = None,
+    chatgpt=None,
+    gemini=None,
 ) -> str:
-    """Build the menu-bar title from the active account and settings."""
-    if active_email is None:
-        return ICON
+    """Build the menu-bar title from selected services/accounts and settings.
+
+    ``settings.title_sources`` lists which entries appear (default:
+    ``["claude:active", "chatgpt", "gemini"]``). For Claude (multi-account),
+    ``"claude:active"`` dynamically follows the active account and
+    ``"claude:<email>"`` pins a specific account. When only a single Claude
+    account renders, the classic ``"⇄ name · 5h% · 7d%"`` layout is preserved;
+    when two or more items render side by side, each uses a compact prefixed
+    segment (e.g. ``"⇄ C 42/18% · G 18%"``).
+    """
     if now is None:
         now = time.time()
-    segments: list[str] = []
-    if settings.show_account_name:
-        segments.append(alias if alias else _local_part(active_email))
-    if settings.title_pct in ("5h", "both"):
-        p = _window_pct(active_usage, "five_hour")
-        if p is not None:
-            segments.append(f"{p:.0f}%")
-    if settings.title_pct in ("7d", "both"):
-        seven = active_usage.get("seven_day") if isinstance(active_usage, dict) else None
-        seven = _rolled_weekly_window(seven, now)  # reflect a passed weekly reset
-        p = seven["pct"] if isinstance(seven, dict) and isinstance(seven.get("pct"), (int, float)) else None
-        if p is not None:
-            segments.append(f"{p:.0f}%")
-    if settings.title_scoped and isinstance(active_usage, dict):
-        # Per-model weekly limits (e.g. Fable), same shape/roll-forward as the
-        # dropdown rows; named so multiple scoped models stay distinguishable.
-        for window in active_usage.get("scoped") or []:
-            window = _rolled_weekly_window(window, now)
-            if isinstance(window, dict) and isinstance(window.get("pct"), (int, float)) and window.get("name"):
-                segments.append(f"{window['name']} {window['pct']:.0f}%")
-    if not segments:
+
+    # Build lookup of Claude accounts by email (and remember active).
+    claude_by_email: dict[str, tuple[str, dict | str | None, str | None]] = {}
+    active_entry: tuple[str, dict | str | None, str | None] | None = None
+    if active_email is not None:
+        active_entry = (active_email, active_usage, alias)
+        claude_by_email[active_email] = active_entry
+    for row in accounts or []:
+        _num, r_email, r_active, r_display, _lg, r_alias, _dis, _fa = row
+        claude_by_email[r_email] = (r_email, r_display, r_alias)
+        if r_active and active_entry is None:
+            active_entry = (r_email, r_display, r_alias)
+
+    # Resolve selected entries while deduplicating identical Claude accounts.
+    # Each entry is (kind, source_key, payload)
+    resolved: list[tuple[str, str, object]] = []
+    seen_claude_emails: set[str] = set()
+    seen_services: set[str] = set()
+
+    for source in settings.title_sources:
+        if source == "claude:active":
+            if active_entry is None:
+                continue
+            em, us, al = active_entry
+            if em in seen_claude_emails:
+                continue
+            seen_claude_emails.add(em)
+            resolved.append(("claude", source, (em, us, al)))
+        elif source.startswith("claude:"):
+            target_email = source[len("claude:") :]
+            entry = claude_by_email.get(target_email)
+            if entry is None:
+                continue
+            em, us, al = entry
+            if em in seen_claude_emails:
+                continue
+            seen_claude_emails.add(em)
+            resolved.append(("claude", source, (em, us, al)))
+        elif source == "chatgpt":
+            if "chatgpt" in seen_services or not settings.show_chatgpt:
+                continue
+            if chatgpt is None or isinstance(chatgpt, str):
+                continue
+            pcts = _chatgpt_title_pcts(chatgpt, settings)
+            if not pcts and settings.title_pct != "off":
+                continue
+            seen_services.add("chatgpt")
+            resolved.append(("chatgpt", source, pcts))
+        elif source == "gemini":
+            if "gemini" in seen_services or not settings.show_gemini:
+                continue
+            if gemini is None or isinstance(gemini, str):
+                continue
+            pcts = _gemini_title_pcts(gemini, settings)
+            if not pcts and settings.title_pct != "off":
+                continue
+            seen_services.add("gemini")
+            resolved.append(("gemini", source, (_gemini_title_prefix(gemini), pcts)))
+
+    if not resolved:
         return ICON
-    return f"{ICON} " + " · ".join(segments)
+
+    # Single-item layout: keep the classic Claude title intact when only one
+    # Claude account is rendered.
+    if len(resolved) == 1:
+        kind, _src, payload = resolved[0]
+        if kind == "claude":
+            em, us, al = payload  # type: ignore[misc]
+            segments: list[str] = []
+            if settings.show_account_name:
+                segments.append(al if al else _local_part(em))
+            pcts, scoped = _claude_title_pcts(us, settings, now)
+            for p in pcts:
+                segments.append(f"{p:.0f}%")
+            for sname, spct in scoped:
+                segments.append(f"{sname} {spct:.0f}%")
+            if not segments:
+                return ICON
+            return f"{ICON} " + " · ".join(segments)
+        if kind == "chatgpt":
+            pcts = payload  # type: ignore[assignment]
+            if pcts:
+                return f"{ICON} GPT " + " · ".join(f"{p:.0f}%" for p in pcts)
+            return f"{ICON} GPT"
+        if kind == "gemini":
+            prefix, pcts = payload  # type: ignore[misc]
+            if pcts:
+                return f"{ICON} {prefix} " + " · ".join(f"{p:.0f}%" for p in pcts)
+            return f"{ICON} {prefix}"
+
+    # Multi-item compact side-by-side layout.
+    claude_count = sum(1 for k, _, _ in resolved if k == "claude")
+    parts: list[str] = []
+    for kind, src, payload in resolved:
+        if kind == "claude":
+            em, us, al = payload  # type: ignore[misc]
+            pcts, scoped = _claude_title_pcts(us, settings, now)
+            if src == "claude:active" and claude_count == 1:
+                prefix = "C"
+            else:
+                prefix = al if al else _local_part(em)
+            body_bits = [b for b in [_compact_pcts(pcts), *(f"{n} {p:.0f}%" for n, p in scoped)] if b]
+            if body_bits:
+                parts.append(f"{prefix} {' '.join(body_bits)}")
+            elif settings.show_account_name or src != "claude:active":
+                parts.append(prefix)
+        elif kind == "chatgpt":
+            pcts = payload  # type: ignore[assignment]
+            txt = _compact_pcts(pcts)
+            parts.append(f"GPT {txt}" if txt else "GPT")
+        elif kind == "gemini":
+            prefix, pcts = payload  # type: ignore[misc]
+            txt = _compact_pcts(pcts)
+            parts.append(f"{prefix} {txt}" if txt else prefix)
+
+    if not parts:
+        return ICON
+    return f"{ICON} " + " · ".join(parts)
 
 
 def format_usage_log(email: str, usage: dict | str | None) -> str | None:
@@ -646,6 +915,8 @@ def run(switcher) -> int:
             self._last_usage_log: dict = {}  # account num -> last-logged (5h, 7d) key
             self._chatgpt = None  # ChatGPTUsage | error str | None (hidden)
             self._chatgpt_at = 0.0
+            self._gemini = None  # GeminiUsage | error str | None (hidden)
+            self._gemini_at = 0.0
             # Auto-switch engine (the same one `cswap auto` runs), hosted in a
             # background thread while enabled.
             self._engine = None
@@ -688,6 +959,7 @@ def run(switcher) -> int:
                 self.snapshot = snap
                 self._snapshot_at = time.time()
                 self._refresh_chatgpt(full)
+                self._refresh_gemini(full)
                 self._dirty = True  # picked up by on_sync_tick on the main thread
             finally:
                 self._refreshing = False
@@ -704,6 +976,19 @@ def run(switcher) -> int:
                 self._chatgpt = fetch_chatgpt_for_menu()
             except Exception:
                 self.switcher._logger.debug("chatgpt usage failed", exc_info=True)
+
+        def _refresh_gemini(self, full):
+            if not self.settings.show_gemini:
+                self._gemini = None
+                return
+            now = time.time()
+            if not full and now - self._gemini_at < GEMINI_REFRESH_S:
+                return
+            self._gemini_at = now
+            try:
+                self._gemini = fetch_gemini_for_menu()
+            except Exception:
+                self.switcher._logger.debug("gemini usage failed", exc_info=True)
 
         def _log_usage(self, snap):
             """Log each account's session/weekly limits when they change.
@@ -826,6 +1111,9 @@ def run(switcher) -> int:
                 self.snapshot["active_usage"],
                 self.settings,
                 alias=self.snapshot.get("active_alias"),
+                accounts=self.snapshot["accounts"],
+                chatgpt=self._chatgpt,
+                gemini=self._gemini,
             )
             # Stop a rumps memory leak: rumps registers each menu item's callback
             # in the process-global NSApp._ns_to_py_and_callback, but Menu.clear()
@@ -869,9 +1157,19 @@ def run(switcher) -> int:
             if chatgpt_items:
                 chatgpt_items.insert(0, None)
 
+            gemini_items = [
+                rumps.MenuItem(line, callback=None)
+                for line in gemini_menu_lines(
+                    self._gemini if self.settings.show_gemini else None
+                )
+            ]
+            if gemini_items:
+                gemini_items.insert(0, None)
+
             self.menu = [
                 *account_items,
                 *chatgpt_items,
+                *gemini_items,
                 None,
                 rumps.MenuItem("Rotate to next", callback=self._switch(None)),
                 rumps.MenuItem("Switch to best", callback=self._switch("best")),
@@ -942,6 +1240,8 @@ def run(switcher) -> int:
 
         def _settings_menu(self, rumps):
             menu = rumps.MenuItem("Settings")
+            menu.add(self._title_sources_menu(rumps))
+
             name_item = rumps.MenuItem("Show account name in menu bar", callback=self.on_toggle_name)
             name_item.state = 1 if self.settings.show_account_name else 0
             menu.add(name_item)
@@ -967,6 +1267,12 @@ def run(switcher) -> int:
             chatgpt_item.state = 1 if self.settings.show_chatgpt else 0
             menu.add(chatgpt_item)
 
+            gemini_item = rumps.MenuItem(
+                "Show Antigravity (Gemini) usage", callback=self.on_toggle_gemini
+            )
+            gemini_item.state = 1 if self.settings.show_gemini else 0
+            menu.add(gemini_item)
+
             interval = rumps.MenuItem("Refresh interval")
             labels = {30: "30 seconds", 60: "60 seconds", 300: "5 minutes"}
             for secs in REFRESH_CHOICES:
@@ -987,6 +1293,53 @@ def run(switcher) -> int:
                 threshold_menu.add(ch)
             menu.add(threshold_menu)
 
+            return menu
+
+        def _title_sources_menu(self, rumps):
+            menu = rumps.MenuItem("Menu bar display")
+            selected = set(self.settings.title_sources)
+            accounts = self.snapshot["accounts"]
+            if len(accounts) >= 2:
+                active_item = rumps.MenuItem(
+                    "Claude (Active)", callback=self._make_toggle_title_source("claude:active")
+                )
+                active_item.state = 1 if "claude:active" in selected else 0
+                menu.add(active_item)
+                for _num, email, _is_active, _disp, _lg, alias, _dis, _fa in accounts:
+                    label = f"{alias} ({email})" if alias else email
+                    key = f"claude:{email}"
+                    ch = rumps.MenuItem(
+                        f"Claude: {label}", callback=self._make_toggle_title_source(key)
+                    )
+                    ch.state = 1 if key in selected else 0
+                    menu.add(ch)
+            elif len(accounts) == 1:
+                _num, email, _is_active, _disp, _lg, alias, _dis, _fa = accounts[0]
+                label = f"{alias} ({email})" if alias else email
+                ch = rumps.MenuItem(
+                    f"Claude: {label}", callback=self._make_toggle_title_source("claude:active")
+                )
+                ch.state = 1 if ("claude:active" in selected or f"claude:{email}" in selected) else 0
+                menu.add(ch)
+            else:
+                ch = rumps.MenuItem(
+                    "Claude (Active)", callback=self._make_toggle_title_source("claude:active")
+                )
+                ch.state = 1 if "claude:active" in selected else 0
+                menu.add(ch)
+
+            menu.add(None)
+            gpt_item = rumps.MenuItem(
+                "ChatGPT (Codex)", callback=self._make_toggle_title_source("chatgpt")
+            )
+            gpt_item.state = 1 if "chatgpt" in selected else 0
+            menu.add(gpt_item)
+
+            gem_item = rumps.MenuItem(
+                "Antigravity (Gemini)", callback=self._make_toggle_title_source("gemini")
+            )
+            gem_item.state = 1 if "gemini" in selected else 0
+            menu.add(gem_item)
             return menu
 
         # ---- callbacks --------------------------------------------------------
@@ -1141,6 +1494,24 @@ def run(switcher) -> int:
             self._save_and_rebuild()
             if self.settings.show_chatgpt:
                 self.refresh_async(full=True)
+
+        def on_toggle_gemini(self, _sender):
+            self.settings.show_gemini = not self.settings.show_gemini
+            self._gemini_at = 0.0  # fetch on the next refresh when turned on
+            self._save_and_rebuild()
+            if self.settings.show_gemini:
+                self.refresh_async(full=True)
+
+        def _make_toggle_title_source(self, source_key):
+            def cb(_sender):
+                sources = list(self.settings.title_sources)
+                if source_key in sources:
+                    sources.remove(source_key)
+                else:
+                    sources.append(source_key)
+                self.settings.title_sources = sources
+                self._save_and_rebuild()
+            return cb
 
         def _make_title_pct(self, mode):
             def cb(_sender):
