@@ -617,3 +617,228 @@ class TestFrameworkBuildWarning:
         # The symptom is that everything looks healthy, so say so.
         msg = menubar.framework_build_warning("Python", "uv", "26.6.2")
         assert "logs nothing" in msg
+
+
+# ---- Gemini + multi-source menu bar selector ---------------------------------
+
+
+def _sample_chatgpt():
+    from claude_swap.chatgpt_usage import ChatGPTUsage, LimitGroup, UsageWindow
+
+    return ChatGPTUsage(
+        plan="plus",
+        email="codex@example.com",
+        limits=[
+            LimitGroup(
+                name="Codex",
+                allowed=True,
+                limit_reached=False,
+                windows=[
+                    UsageWindow("5h", 23.0, 18000, None),
+                    UsageWindow("7d", 61.0, 604800, None),
+                ],
+            )
+        ],
+        credits=None,
+        fetched_at=1_750_000_000.0,
+    )
+
+
+def _sample_gemini():
+    from claude_swap.gemini_usage import GeminiUsage, QuotaBucket
+
+    return GeminiUsage(
+        email="alice@gmail.com",
+        plan="Google AI Pro",
+        project_id="proj-1",
+        buckets=[
+            QuotaBucket("gemini-2.5-pro", "2.5 Pro", 25.0, 0.75, None, "REQUESTS"),
+            QuotaBucket("gemini-2.5-flash", "2.5 Flash", 10.0, 0.90, None, "REQUESTS"),
+        ],
+        fetched_at=1_750_000_000.0,
+    )
+
+
+def test_settings_title_sources_round_trip_and_validation(tmp_path):
+    path = tmp_path / "menubar_settings.json"
+    s = menubar.MenuBarSettings(
+        show_gemini=False, title_sources=["claude:work@example.com", "gemini"]
+    )
+    s.save(path)
+    loaded = menubar.MenuBarSettings.load(path)
+    assert loaded.show_gemini is False
+    assert loaded.title_sources == ["claude:work@example.com", "gemini"]
+
+    # Empty list is preserved (distinct from unset).
+    menubar.MenuBarSettings(title_sources=[]).save(path)
+    assert menubar.MenuBarSettings.load(path).title_sources == []
+
+    # Invalid element types fall back to default.
+    path.write_text('{"title_sources": [123, true]}', encoding="utf-8")
+    assert menubar.MenuBarSettings.load(path).title_sources == list(
+        menubar.DEFAULT_TITLE_SOURCES
+    )
+
+
+def test_gemini_menu_lines():
+    assert menubar.gemini_menu_lines(None) == []
+    assert menubar.gemini_menu_lines("token expired") == ["Gemini", "  token expired"]
+    lines = menubar.gemini_menu_lines(_sample_gemini())
+    assert lines[0] == "Gemini · alice@gmail.com [Google AI Pro]"
+    assert any("2.5 Pro" in line and "25%" in line for line in lines[1:])
+
+
+def test_fetch_gemini_for_menu_returns_none_when_not_logged_in(tmp_path):
+    assert menubar.fetch_gemini_for_menu(tmp_path, keychain_reader=lambda: None) is None
+
+
+def test_format_title_multi_service_side_by_side():
+    usage_a = {"five_hour": {"pct": 42.0}, "seven_day": {"pct": 18.0}}
+    usage_b = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 5.0}}
+    accounts = [
+        (1, "alice@example.com", True, usage_a, usage_a, "work", False, None),
+        (2, "bob@example.com", False, usage_b, usage_b, "personal", False, None),
+    ]
+    s = menubar.MenuBarSettings()  # default: ["claude:active", "chatgpt", "gemini"]
+
+    # Claude active + Gemini
+    title = menubar.format_title(
+        "alice@example.com",
+        usage_a,
+        s,
+        alias="work",
+        accounts=accounts,
+        gemini=_sample_gemini(),
+    )
+    assert title == f"{menubar.ICON} C 42/18% · G 25%"
+
+    # Claude active + ChatGPT + Gemini
+    title_all = menubar.format_title(
+        "alice@example.com",
+        usage_a,
+        s,
+        alias="work",
+        accounts=accounts,
+        chatgpt=_sample_chatgpt(),
+        gemini=_sample_gemini(),
+    )
+    assert title_all == f"{menubar.ICON} C 42/18% · GPT 23/61% · G 25%"
+
+
+def test_format_title_specific_claude_accounts_and_dedup():
+    usage_a = {"five_hour": {"pct": 42.0}, "seven_day": {"pct": 18.0}}
+    usage_b = {"five_hour": {"pct": 10.0}, "seven_day": {"pct": 5.0}}
+    accounts = [
+        (1, "alice@example.com", True, usage_a, usage_a, "work", False, None),
+        (2, "bob@example.com", False, usage_b, usage_b, "personal", False, None),
+    ]
+
+    # Pin a non-active Claude account alongside Gemini
+    s = menubar.MenuBarSettings(title_sources=["claude:bob@example.com", "gemini"])
+    assert (
+        menubar.format_title(
+            "alice@example.com",
+            usage_a,
+            s,
+            alias="work",
+            accounts=accounts,
+            gemini=_sample_gemini(),
+        )
+        == f"{menubar.ICON} personal 10/5% · G 25%"
+    )
+
+    # Two Claude accounts side by side
+    s2 = menubar.MenuBarSettings(
+        title_sources=["claude:active", "claude:bob@example.com"]
+    )
+    assert (
+        menubar.format_title(
+            "alice@example.com", usage_a, s2, alias="work", accounts=accounts
+        )
+        == f"{menubar.ICON} work 42/18% · personal 10/5%"
+    )
+
+    # Dedup when both active and the active account's explicit entry are selected
+    s_dup = menubar.MenuBarSettings(
+        title_sources=["claude:active", "claude:alice@example.com"]
+    )
+    assert (
+        menubar.format_title(
+            "alice@example.com", usage_a, s_dup, alias="work", accounts=accounts
+        )
+        == f"{menubar.ICON} work · 42% · 18%"
+    )
+
+
+def test_format_title_single_external_or_empty_and_visibility_toggles():
+    usage_a = {"five_hour": {"pct": 42.0}, "seven_day": {"pct": 18.0}}
+
+    # Only Gemini selected
+    s_gem = menubar.MenuBarSettings(title_sources=["gemini"])
+    assert (
+        menubar.format_title("alice@example.com", usage_a, s_gem, gemini=_sample_gemini())
+        == f"{menubar.ICON} G 25%"
+    )
+
+    # Only ChatGPT selected
+    s_gpt = menubar.MenuBarSettings(title_sources=["chatgpt"])
+    assert (
+        menubar.format_title("alice@example.com", usage_a, s_gpt, chatgpt=_sample_chatgpt())
+        == f"{menubar.ICON} GPT 23% · 61%"
+    )
+
+    # Empty selection -> icon only
+    s_empty = menubar.MenuBarSettings(title_sources=[])
+    assert (
+        menubar.format_title(
+            "alice@example.com",
+            usage_a,
+            s_empty,
+            chatgpt=_sample_chatgpt(),
+            gemini=_sample_gemini(),
+        )
+        == menubar.ICON
+    )
+
+    # show_gemini=False omits Gemini from the title even if listed in title_sources
+    s_hidden = menubar.MenuBarSettings(show_gemini=False)
+    assert (
+        menubar.format_title(
+            "alice@example.com", usage_a, s_hidden, gemini=_sample_gemini()
+        )
+        == f"{menubar.ICON} alice · 42% · 18%"
+    )
+
+
+def test_antigravity_menu_lines_and_title():
+    from claude_swap.gemini_usage import GeminiUsage, QuotaBucket
+
+    agy = GeminiUsage(
+        email=None,
+        plan=None,
+        project_id=None,
+        buckets=[
+            QuotaBucket("gemini-5h", "5h", 98.2, 0.018, None, group="Gemini Models", window="5h"),
+            QuotaBucket("gemini-weekly", "7d", 27.6, 0.724, None, group="Gemini Models", window="weekly"),
+            QuotaBucket("3p-5h", "5h", 0.0, 1.0, None, group="Claude and GPT models", window="5h"),
+        ],
+        fetched_at=1_750_000_000.0,
+        provider="antigravity",
+    )
+    lines = menubar.gemini_menu_lines(agy)
+    assert lines[0] == "Antigravity"
+    assert any("Gemini Models" in line for line in lines)
+    assert any("5h:" in line and "98%" in line for line in lines)
+
+    usage_a = {"five_hour": {"pct": 42.0}, "seven_day": {"pct": 18.0}}
+    s_solo = menubar.MenuBarSettings(title_sources=["gemini"])
+    assert (
+        menubar.format_title("alice@example.com", usage_a, s_solo, gemini=agy)
+        == f"{menubar.ICON} AGY 98% · 28%"
+    )
+
+    s_multi = menubar.MenuBarSettings(title_sources=["claude:active", "gemini"])
+    assert (
+        menubar.format_title("alice@example.com", usage_a, s_multi, gemini=agy)
+        == f"{menubar.ICON} C 42/18% · AGY 98/28%"
+    )
