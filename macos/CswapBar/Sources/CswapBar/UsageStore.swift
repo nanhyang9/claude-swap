@@ -29,6 +29,24 @@ final class UsageStore: ObservableObject {
         (antigravityAccounts.first { $0.active } ?? antigravityAccounts.first)?.usage
     }
 
+    /// Antigravity model groups folded in every account card, by group name.
+    @Published private(set) var collapsedAntigravityGroups: [String]
+
+    func isAntigravityGroupCollapsed(_ name: String) -> Bool {
+        collapsedAntigravityGroups.contains(name)
+    }
+
+    func toggleAntigravityGroup(_ name: String) {
+        if let index = collapsedAntigravityGroups.firstIndex(of: name) {
+            collapsedAntigravityGroups.remove(at: index)
+        } else {
+            collapsedAntigravityGroups.append(name)
+        }
+        UserDefaults.standard.set(
+            collapsedAntigravityGroups, forKey: Self.collapsedAntigravityGroupsKey
+        )
+    }
+
     @Published var showChatGPT: Bool {
         didSet {
             UserDefaults.standard.set(showChatGPT, forKey: Self.showChatGPTKey)
@@ -212,6 +230,7 @@ final class UsageStore: ObservableObject {
 
     private static let showChatGPTKey = "showChatGPT"
     private static let showGeminiKey = "showGemini"
+    private static let collapsedAntigravityGroupsKey = "antigravityCollapsedGroups"
     private static let menuBarSourcesKey = "menuBarSources"
     private static let menuBarHiddenWindowsKey = "menuBarHiddenWindows"
     private static let menuBarSpacingKey = "menuBarSpacing"
@@ -234,6 +253,8 @@ final class UsageStore: ObservableObject {
         menuBarHiddenWindows = defaults.stringArray(forKey: Self.menuBarHiddenWindowsKey) ?? []
         menuBarSpacing = defaults.object(forKey: Self.menuBarSpacingKey) as? Int ?? 8
         cswapPath = defaults.string(forKey: CswapCLI.pathDefaultsKey) ?? ""
+        collapsedAntigravityGroups =
+            defaults.stringArray(forKey: Self.collapsedAntigravityGroupsKey) ?? []
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
             self?.refresh()

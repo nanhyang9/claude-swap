@@ -643,6 +643,7 @@ struct GeminiCard: View {
     let actionsDisabled: Bool
     let onRemove: () -> Void
 
+    @EnvironmentObject private var store: UsageStore
     @State private var confirmingRemove = false
 
     private var displayEmail: String? { email ?? usage?.email }
@@ -691,16 +692,17 @@ struct GeminiCard: View {
                 } else if !usage.bucketGroups.isEmpty {
                     ForEach(usage.bucketGroups) { group in
                         if usage.bucketGroups.count > 1 {
-                            Text(verbatim: group.name)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
+                            groupHeader(group)
                         }
-                        ForEach(group.buckets) { bucket in
-                            UsageBar(
-                                label: bucket.label,
-                                pct: bucket.usedPercent,
-                                reset: bucket.resetDate
-                            )
+                        if usage.bucketGroups.count <= 1
+                            || !store.isAntigravityGroupCollapsed(group.name) {
+                            ForEach(group.buckets) { bucket in
+                                UsageBar(
+                                    label: bucket.label,
+                                    pct: bucket.usedPercent,
+                                    reset: bucket.resetDate
+                                )
+                            }
                         }
                     }
                 } else {
@@ -728,6 +730,37 @@ struct GeminiCard: View {
             }
         }
         .card(highlighted: showsActive && isActive)
+    }
+
+    private func groupHeader(_ group: GeminiBucketGroup) -> some View {
+        let collapsed = store.isAntigravityGroupCollapsed(group.name)
+        let tightest = group.buckets.map(\.usedPercent).max() ?? 0
+        let summary = group.buckets
+            .map { "\($0.label) \(Int($0.usedPercent.rounded()))%" }
+            .joined(separator: " · ")
+        return Button {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                store.toggleAntigravityGroup(group.name)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 9, weight: .semibold))
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                Text(verbatim: group.name)
+                    .font(.system(size: 11, weight: .medium))
+                Spacer(minLength: 4)
+                if collapsed {
+                    Text(verbatim: summary)
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(UsageLevel(tightest).color)
+                }
+            }
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(collapsed ? "Show this group" : "Hide this group")
     }
 
     private var removeConfirmation: some View {
