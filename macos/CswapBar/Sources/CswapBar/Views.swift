@@ -150,7 +150,7 @@ struct ContentView: View {
             } label: {
                 Label("Add account", systemImage: "plus.circle")
             }
-            .help("Sign in to another Claude account and add it")
+            .help("Add another Claude or Antigravity account")
             Spacer()
             Button {
                 store.switchToBest()
@@ -231,8 +231,30 @@ struct ContentView: View {
             )
         case .chatgpt:
             ChatGPTCard(usage: store.chatgpt, error: store.chatgptError)
+        case .antigravity(let account):
+            GeminiCard(
+                usage: account.usage,
+                error: account.error,
+                email: account.email,
+                isActive: account.active,
+                showsActive: store.antigravityAccounts.count > 1,
+                canRemove: account.saved && account.email != nil,
+                actionsDisabled: store.busyMessage != nil,
+                onRemove: {
+                    if let email = account.email { store.removeAntigravityAccount(email) }
+                }
+            )
         case .gemini:
-            GeminiCard(usage: store.gemini, error: store.geminiError)
+            GeminiCard(
+                usage: nil,
+                error: store.geminiError,
+                email: nil,
+                isActive: false,
+                showsActive: false,
+                canRemove: false,
+                actionsDisabled: true,
+                onRemove: {}
+            )
         }
     }
 
@@ -614,6 +636,16 @@ struct ChatGPTCard: View {
 struct GeminiCard: View {
     let usage: GeminiUsage?
     let error: String?
+    let email: String?
+    let isActive: Bool
+    let showsActive: Bool
+    let canRemove: Bool
+    let actionsDisabled: Bool
+    let onRemove: () -> Void
+
+    @State private var confirmingRemove = false
+
+    private var displayEmail: String? { email ?? usage?.email }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -628,13 +660,27 @@ struct GeminiCard: View {
                 if let plan = usage?.plan {
                     Pill(text: plan.uppercased(), color: Theme.activeAccent)
                 }
+                if showsActive && isActive {
+                    Pill(text: "ACTIVE", color: Theme.activeAccent)
+                }
                 Spacer()
-                if let email = usage?.email {
+                if let email = displayEmail {
                     Text(verbatim: email)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                }
+                if canRemove {
+                    Button {
+                        confirmingRemove = true
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10))
+                    .help("Remove this Antigravity account from Claude Swap")
+                    .disabled(actionsDisabled)
                 }
             }
             if let usage {
@@ -677,8 +723,42 @@ struct GeminiCard: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
+            if confirmingRemove {
+                removeConfirmation
+            }
         }
-        .card()
+        .card(highlighted: showsActive && isActive)
+    }
+
+    private var removeConfirmation: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: "Remove \(displayEmail ?? "") from Claude Swap?")
+                .font(.system(size: 12, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            Text(verbatim: isActive
+                 ? "Antigravity stays signed in to it, but Claude Swap stops showing it."
+                 : "Its saved sign-in is deleted from Claude Swap. Antigravity itself is not changed.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel") { confirmingRemove = false }
+                    .controlSize(.small)
+                Button("Remove") {
+                    confirmingRemove = false
+                    onRemove()
+                }
+                .controlSize(.small)
+                .buttonStyle(.borderedProminent)
+                .tint(UsageLevel.critical.color)
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(UsageLevel.critical.color.opacity(0.08))
+        )
     }
 }
 
@@ -817,6 +897,27 @@ struct AccountPanel: View {
                     }
                     .controlSize(.small)
                     .disabled(store.busyMessage != nil)
+                }
+            }
+
+            if isNew {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        ProviderIconView(provider: .gemini, size: 13)
+                        Text(verbatim: "Add an Antigravity account")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(verbatim: "Terminal runs agy login. Antigravity stays signed in to its current account afterwards.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        Button("Sign in with agy") { store.signInAntigravityInTerminal() }
+                            .controlSize(.small)
+                    }
                 }
             }
         }
