@@ -21,3 +21,8 @@ Swift 시험 18개 통과. 실제 타이머 오차와 실행 시간이 0인 가�
 
 ## E
 7개 조합에서 배치당 1회 호출을 검증했다. 경로와 실행 파일 변경, 설정에서 확인한 버전 변경 시 기능을 재평가한다. 명시적으로 해당 명령이 거부된 경우만 호환 경로를 사용한다. 옵션 오류를 미지원으로 오인한 경우, 자식이 파이프를 먼저 닫아 제한을 넘긴 경우, 제공자 문구에 민감한 값이 남은 경우를 재현해 고쳤다. Swift 53개 통과. 재잠금 중 밀린 복귀와 구형 CLI 재선택도 시험했다.
+
+## G
+새 snapshot에 활성 계획이 없는 경우도 일반 180초임을 명시했다. 잠금 경합 동안 조회하지 않고 중단된 교체를 다음 잠금에서 먼저 복구하는 시험을 추가했다. 대화형 로그인 실패 후 복원까지 실패하면 두 번 쓰던 현상을 재현해 finally에서 한 번만 복원한다. 사용자에게 보이는 명령 출력과 측정·오류 기록을 구분했다.
+
+최종 c1b4322에서 uv run --group dev pytest -q 3072 통과, 4 건너뜀, 기존 pytest 클래스 fixture 경고 3건. 계정·앱 계약·통합 조회 세 파일은 60 통과. swift test --package-path macos/CswapBar 53 통과. swift build --package-path macos/CswapBar -c release와 macos/CswapBar/build-app.sh 성공. 앱 85 MB, codesign --verify --deep --strict 및 번들 Python -I -B로 실제 CLI와 세 모의 제공자의 통합 응답 확인. git diff --check와 421d5f4 조상 검사 통과. 설치, 실계정 변경, 푸시는 하지 않았다.
