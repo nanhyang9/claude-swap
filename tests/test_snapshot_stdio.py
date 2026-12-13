@@ -279,6 +279,7 @@ def test_client_falls_back_to_one_shot_after_resident_failure(
 
     assert response["results"]["claude"]["data"]["mode"] == "one-shot"
     assert client.stats.fallbacks == 1
+    assert client.request(["claude"])["results"]["claude"]["data"]["mode"] == "one-shot"
     assert client.stats.starts == 1  # the failed resident child was not restarted
     client.shutdown()
     assert client._process is None

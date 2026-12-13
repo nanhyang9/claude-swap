@@ -86,8 +86,8 @@ class SnapshotClient:
     """One-request-at-a-time client with a one-shot fallback deadline."""
 
     command: list[str] = field(default_factory=default_command)
-    timeout: float = 150.0
-    shutdown_grace: float = 130.0
+    timeout: float = 270.0
+    shutdown_grace: float = 270.0
     stats: ClientStats = field(default_factory=ClientStats)
 
     def __post_init__(self) -> None:
@@ -121,7 +121,7 @@ class SnapshotClient:
         new_command = list(command)
         if new_command == self.command:
             return
-        self.shutdown(grace=5.0)
+        self.shutdown()
         self.command = new_command
 
     def shutdown(self, *, grace: float | None = None) -> None:
@@ -178,7 +178,6 @@ class SnapshotClient:
             request_id = f"app-{os.getpid()}-{self._sequence}"
 
         if self._fallback_next:
-            self._fallback_next = False
             self.stats.fallbacks += 1
             envelope = self._one_shot(names)
             self.stats.requests += 1
@@ -203,15 +202,15 @@ class SnapshotClient:
             process.stdin.flush()
             line = process.stdout.readline()
         except (BrokenPipeError, OSError, ValueError) as exc:
-            self.shutdown(grace=5.0)
+            self.shutdown()
             raise SnapshotClientError("Resident snapshot pipe failed.") from exc
         if not line:
-            self.shutdown(grace=5.0)
+            self.shutdown()
             raise SnapshotClientError("Resident snapshot server closed.")
         try:
             return parse_response(line, request_id)
         except SnapshotProtocolError:
-            self.shutdown(grace=5.0)
+            self.shutdown()
             raise
 
     def _one_shot(self, providers: list[str]) -> dict[str, Any]:
