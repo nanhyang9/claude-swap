@@ -27,6 +27,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     )
 
+    /// Compares the final menu bar input; identical values skip image work.
+    private lazy var statusModel = MenuBarStatusModel { [weak self] input in
+        self?.applyMenuBar(input)
+    }
+
+    /// Many store changes in one run-loop turn become one status item update.
+    private lazy var statusCoalescer = MainLoopUpdateCoalescer { [weak self] in
+        self?.updateStatusButton()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = item.button {
@@ -42,8 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         updateStatusButton()
         storeObserver = store.objectWillChange.sink { [weak self] _ in
-            // objectWillChange fires before the new values land.
-            DispatchQueue.main.async { self?.updateStatusButton() }
+            // objectWillChange fires before the new values land; the coalescer
+            // runs once on the next main-loop turn when they are final.
+            self?.statusCoalescer.request()
         }
     }
 
@@ -67,16 +78,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// usage percentages as a single template image (native Light/Dark tinting),
     /// or the Claude icon alone until a reading arrives.
     private func updateStatusButton() {
+        guard statusItem?.button != nil else { return }
+        statusModel.update(
+            segments: store.menuBarSegments,
+            spacing: store.menuBarSpacing
+        )
+    }
+
+    private func applyMenuBar(_ input: MenuBarStatusModel.Input) {
         guard let button = statusItem?.button else { return }
-        let segments = store.menuBarSegments
         button.title = ""
         button.toolTip = "Claude Swap"
 
-        if segments.isEmpty {
+        if input.segments.isEmpty {
             button.image = ServiceProvider.claude.menuBarImage(size: 14)
         } else {
             button.image = ServiceProvider.menuBarCompositeImage(
-                segments: segments, segmentGap: CGFloat(store.menuBarSpacing)
+                segments: input.segments, segmentGap: CGFloat(input.spacing)
             )
         }
     }
@@ -203,5 +221,62 @@ final class PopoverLifecycle<Content: AnyObject> {
         let reopen = reopenAfterClose
         reopenAfterClose = false
         return reopen
+    }
+}
+
+/// The exact values that decide the menu bar image. Comparing the final input
+/// avoids regenerating an identical image for every unrelated store change.
+final class MenuBarStatusModel {
+    struct Input: Equatable {
+        let segments: [UsageStore.MenuBarSegment]
+        let spacing: Int
+    }
+
+    private let render: (Input) -> Void
+    private var lastInput: Input?
+    private(set) var renderCount = 0
+
+    init(render: @escaping (Input) -> Void) {
+        self.render = render
+    }
+
+    /// Returns true only when the input differs and an image was regenerated.
+    @discardableResult
+    func update(segments: [UsageStore.MenuBarSegment], spacing: Int) -> Bool {
+        let input = Input(segments: segments, spacing: spacing)
+        guard input != lastInput else { return false }
+        lastInput = input
+        renderCount += 1
+        render(input)
+        return true
+    }
+}
+
+/// Merges many `objectWillChange` notifications into one main-loop turn.
+final class MainLoopUpdateCoalescer {
+    private var scheduled = false
+    private let schedule: (@escaping () -> Void) -> Void
+    private let action: () -> Void
+    private(set) var runCount = 0
+
+    init(
+        schedule: @escaping (@escaping () -> Void) -> Void = {
+            DispatchQueue.main.async(execute: $0)
+        },
+        action: @escaping () -> Void
+    ) {
+        self.schedule = schedule
+        self.action = action
+    }
+
+    func request() {
+        guard !scheduled else { return }
+        scheduled = true
+        schedule { [weak self] in
+            guard let self else { return }
+            self.scheduled = false
+            self.runCount += 1
+            self.action()
+        }
     }
 }

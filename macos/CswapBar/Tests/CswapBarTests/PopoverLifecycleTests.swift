@@ -81,6 +81,91 @@ final class PopoverLifecycleTests: XCTestCase {
         XCTAssertTrue(isEditing, "reopening starts a clean editor")
     }
 
+    // MARK: - Menu bar image input
+
+    private let claude = UsageStore.MenuBarSegment(
+        provider: .claude, label: nil, text: "42%"
+    )
+    private let gemini = UsageStore.MenuBarSegment(
+        provider: .gemini, label: nil, text: "18/7%"
+    )
+
+    func testIdenticalSegmentsAndSpacingSkipImageRendering() {
+        var inputs: [MenuBarStatusModel.Input] = []
+        var images: [NSImage] = []
+        let model = MenuBarStatusModel { input in
+            inputs.append(input)
+            // The production closure draws the composite menu bar image here.
+            images.append(NSImage(size: NSSize(width: 1, height: 1)))
+        }
+
+        XCTAssertTrue(model.update(segments: [claude, gemini], spacing: 8))
+        XCTAssertEqual(model.renderCount, 1)
+
+        // Unrelated state changes still deliver the same final values.
+        XCTAssertFalse(model.update(segments: [claude, gemini], spacing: 8))
+        XCTAssertFalse(model.update(segments: [claude, gemini], spacing: 8))
+        XCTAssertEqual(model.renderCount, 1)
+        XCTAssertEqual(inputs.count, 1)
+        XCTAssertEqual(images.count, 1, "identical inputs did not create images")
+    }
+
+    func testEachFinalInputChangeRendersOnce() {
+        let model = MenuBarStatusModel { _ in }
+
+        XCTAssertTrue(model.update(segments: [claude], spacing: 8))
+        XCTAssertTrue(model.update(segments: [claude], spacing: 10))
+        XCTAssertEqual(model.renderCount, 2, "spacing alone regenerates once")
+
+        // Order and visibility are part of the segments themselves.
+        XCTAssertTrue(model.update(segments: [gemini, claude], spacing: 10))
+        XCTAssertTrue(model.update(segments: [gemini], spacing: 10))
+        XCTAssertTrue(model.update(segments: [], spacing: 10))
+        XCTAssertEqual(model.renderCount, 5, "empty state still renders the fallback icon")
+
+        XCTAssertFalse(model.update(segments: [], spacing: 10))
+        XCTAssertEqual(model.renderCount, 5)
+    }
+
+    func testTemplateImagesStayTemplate() {
+        let icon = ServiceProvider.claude.menuBarImage(size: 14)
+        XCTAssertTrue(icon.isTemplate)
+
+        let composite = ServiceProvider.menuBarCompositeImage(
+            segments: [claude], segmentGap: 8
+        )
+        XCTAssertTrue(composite.isTemplate, "Light/Dark tinting relies on template images")
+    }
+
+    // MARK: - Main-loop coalescing
+
+    func testManyStoreChangesCoalesceIntoOneMainLoopUpdate() {
+        var pending: (() -> Void)?
+        var runs = 0
+        let coalescer = MainLoopUpdateCoalescer(
+            schedule: { pending = $0 },
+            action: { runs += 1 }
+        )
+
+        coalescer.request()
+        coalescer.request()
+        coalescer.request()
+        XCTAssertEqual(runs, 0, "nothing runs synchronously")
+        XCTAssertNotNil(pending)
+
+        let first = pending
+        pending = nil
+        first?()
+        XCTAssertEqual(runs, 1)
+        XCTAssertEqual(coalescer.runCount, 1)
+
+        coalescer.request()
+        let second = pending
+        pending = nil
+        second?()
+        XCTAssertEqual(runs, 2)
+    }
+
     // MARK: - Account expansion
 
     func testExpansionOverridesSurviveViewRecreation() {
