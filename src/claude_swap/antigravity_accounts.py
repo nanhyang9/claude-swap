@@ -19,6 +19,7 @@ import base64
 import json
 import subprocess
 import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -36,6 +37,31 @@ STORE_SERVICE = "claude-swap-antigravity"
 RESTORE_ACCOUNT = "__restore__"
 
 BLOB_PREFIX = "go-keyring-base64:"
+
+# Fixed, non-secret error text. Account rows and top-level responses never echo
+# raw `agy` stderr, Keychain details, tokens, blobs or email addresses.
+SAVED_LOGIN_MISSING = (
+    "The saved Antigravity login is missing. Add the account again."
+)
+SAVED_LOGIN_UNREADABLE = "The saved Antigravity login could not be read."
+SAVED_LOGIN_MISMATCH = (
+    "The saved Antigravity login belongs to a different account. "
+    "Add the account again."
+)
+LOGIN_CHANGED = (
+    "Antigravity changed its login while this account was being read. "
+    "Refresh to try again."
+)
+USAGE_UNREADABLE = "Antigravity usage could not be read."
+USAGE_TIMED_OUT = "Antigravity usage timed out."
+USAGE_MISMATCH = "Antigravity returned usage for a different account."
+BUDGET_EXHAUSTED = (
+    "Antigravity usage check ran out of time before every account was read."
+)
+RECOVERY_FAILED = (
+    "A previous Antigravity account restore could not be completed. "
+    "Try again before reading or changing accounts."
+)
 
 
 class AntigravityAccountsError(gemini_usage.GeminiUsageError):
@@ -213,11 +239,29 @@ def _write_marker(mode: str) -> None:
     fsutil.atomic_write_text(_restore_path(), json.dumps({"mode": mode}) + "\n")
 
 
+def _same_email(left: str | None, right: str | None) -> bool:
+    return (
+        left is not None
+        and right is not None
+        and left.strip().lower() == right.strip().lower()
+    )
+
+
+def _safe_usage_error(exc: BaseException) -> str:
+    """Map a provider failure to fixed text without echoing stderr or tokens."""
+    text = str(exc).lower()
+    if "timed out" in text or "timeout" in text:
+        return USAGE_TIMED_OUT
+    return USAGE_UNREADABLE
+
+
 def recover_pending_swap() -> bool:
     """Finish a swap a previous run was interrupted in the middle of.
 
     Assumes the caller holds the account lock. Returns ``True`` when a marker
-    was present and handled.
+    was present and handled. A restore that cannot be confirmed raises with
+    the backup item and marker left in place, so the next run retries it
+    instead of treating the account as safe.
     """
     marker = _restore_path()
     if not marker.exists():
@@ -231,14 +275,24 @@ def recover_pending_swap() -> bool:
         raw_mode = data.get("mode")
         if raw_mode in ("restore", "delete"):
             mode = raw_mode
-    if mode == "restore":
-        blob = macos_keychain.get_password(STORE_SERVICE, RESTORE_ACCOUNT)
-        if blob is not None:
+    if mode is None:
+        # A marker we cannot interpret may still guard a live-login backup.
+        # Leave both in place and stop rather than delete the only copy.
+        raise AntigravityAccountsError(RECOVERY_FAILED)
+    try:
+        if mode == "restore":
+            blob = macos_keychain.get_password(STORE_SERVICE, RESTORE_ACCOUNT)
+            if blob is None:
+                raise AntigravityAccountsError(RECOVERY_FAILED)
             _write_live(blob)
-    elif mode == "delete":
-        _delete_live()
-    macos_keychain.delete_password(STORE_SERVICE, RESTORE_ACCOUNT)
+        elif mode == "delete":
+            _delete_live()
+    except AntigravityAccountsError:
+        raise
+    except macos_keychain.KEYCHAIN_ERRORS:
+        raise AntigravityAccountsError(RECOVERY_FAILED) from None
     marker.unlink(missing_ok=True)
+    macos_keychain.delete_password(STORE_SERVICE, RESTORE_ACCOUNT)
     return True
 
 
@@ -254,13 +308,21 @@ def _begin_swap(live: str | None) -> None:
 
 
 def _end_swap(live: str | None) -> None:
-    """Put the original live login back and clear the swap state."""
-    if live is not None:
-        _write_live(live)
-    else:
-        _delete_live()
-    macos_keychain.delete_password(STORE_SERVICE, RESTORE_ACCOUNT)
+    """Put the original live login back and clear the swap state.
+
+    The backup item and marker are cleared only after the live item has been
+    written. A failed restore raises with both left in place so the next run
+    (``recover_pending_swap``) retries instead of losing the only copy.
+    """
+    try:
+        if live is not None:
+            _write_live(live)
+        else:
+            _delete_live()
+    except macos_keychain.KEYCHAIN_ERRORS:
+        raise AntigravityAccountsError(RECOVERY_FAILED) from None
     _restore_path().unlink(missing_ok=True)
+    macos_keychain.delete_password(STORE_SERVICE, RESTORE_ACCOUNT)
 
 
 # ---------------------------------------------------------------- commands
@@ -307,7 +369,7 @@ def remove(email: str) -> str:
             macos_keychain.delete_password(STORE_SERVICE, stored)
             return stored
         raise AntigravityAccountsError(
-            f"No saved Antigravity account {email}."
+            "No saved Antigravity account matches that email."
         )
 
 
@@ -336,10 +398,13 @@ def _single_account_usage(
     agy_path: str | Path | None,
 ) -> list[AccountRow]:
     """Legacy single-account path used off macOS or when ``agy`` is absent."""
-    if agy_path:
-        usage = gemini_usage.get_gemini_usage(agy_path=agy_path)
-    else:
-        usage = gemini_usage.get_gemini_usage()
+    try:
+        if agy_path:
+            usage = gemini_usage.get_gemini_usage(agy_path=agy_path)
+        else:
+            usage = gemini_usage.get_gemini_usage()
+    except gemini_usage.GeminiUsageError as e:
+        raise AntigravityAccountsError(_safe_usage_error(e)) from None
     return [
         AccountRow(
             email=usage.email,
@@ -357,14 +422,50 @@ def list_usage(
     runner: Callable[..., Any] | None = None,
     timeout_s: float = 20.0,
     lock_timeout: float = 25.0,
+    budget_s: float | None = None,
+    recovery_margin_s: float = 0.0,
+    clock: Callable[[], float] | None = None,
 ) -> list[AccountRow]:
-    """Return one :class:`AccountRow` per saved account plus the live one."""
+    """Return one :class:`AccountRow` per saved account plus the live one.
+
+    ``budget_s`` is an optional monotonic-wall-clock budget for the whole
+    pass (lock wait included). ``recovery_margin_s`` is held back so the
+    final ``_end_swap`` can put the live login back; once less than that
+    remains, no new account swap is started and unqueried rows carry a fixed
+    error instead. ``clock`` is injectable for tests.
+    """
     if not supported() or (
         runner is None and gemini_usage.find_agy(agy_path) is None
     ):
         return _single_account_usage(agy_path=agy_path)
 
-    with _lock(lock_timeout):
+    now_fn = clock or time.monotonic
+    deadline = None if budget_s is None else now_fn() + budget_s
+
+    def remaining() -> float | None:
+        return None if deadline is None else deadline - now_fn()
+
+    def can_start_swap() -> bool:
+        left = remaining()
+        return left is None or left - recovery_margin_s >= timeout_s
+
+    def call_timeout() -> float | None:
+        left = remaining()
+        if left is None:
+            return timeout_s
+        available = left - recovery_margin_s
+        if available <= 0.0:
+            return None
+        return min(timeout_s, available)
+
+    lock_wait = lock_timeout
+    left = remaining()
+    if left is not None:
+        lock_wait = min(lock_timeout, left - recovery_margin_s)
+        if lock_wait <= 0.0:
+            raise AntigravityAccountsError(BUDGET_EXHAUSTED)
+
+    with _lock(lock_wait):
         recover_pending_swap()
         live = _read_live()
         live_email = blob_email(live)
@@ -373,10 +474,16 @@ def list_usage(
         live_lower = live_email.lower() if live_email is not None else None
 
         if not saved and live is None:
-            # Surface agy's own "not signed in" message rather than an empty list.
-            gemini_usage.get_antigravity_usage(
-                agy_path=agy_path, timeout_s=timeout_s, runner=runner
-            )
+            # Surface a fixed safe message rather than agy's raw stderr.
+            effective = call_timeout()
+            if effective is None:
+                raise AntigravityAccountsError(BUDGET_EXHAUSTED)
+            try:
+                gemini_usage.get_antigravity_usage(
+                    agy_path=agy_path, timeout_s=effective, runner=runner
+                )
+            except gemini_usage.GeminiUsageError as e:
+                raise AntigravityAccountsError(_safe_usage_error(e)) from None
             return []
 
         order: list[tuple[str, bool]] = []
@@ -386,24 +493,42 @@ def list_usage(
 
         active_usage: gemini_usage.GeminiUsage | None = None
         active_error: str | None = None
+        external_change = False
         if live_email is not None:
-            try:
-                active_usage = gemini_usage.get_antigravity_usage(
-                    agy_path=agy_path, timeout_s=timeout_s, runner=runner
-                )
-            except gemini_usage.GeminiUsageError as e:
-                active_error = str(e)
+            effective = call_timeout()
+            if effective is None:
+                active_error = BUDGET_EXHAUSTED
+            else:
+                try:
+                    active_usage = gemini_usage.get_antigravity_usage(
+                        agy_path=agy_path, timeout_s=effective, runner=runner
+                    )
+                except gemini_usage.GeminiUsageError as e:
+                    active_error = _safe_usage_error(e)
+                if active_usage is not None and not _same_email(
+                    active_usage.email, live_email
+                ):
+                    # Never display another account's quota under this row.
+                    active_usage = None
+                    active_error = USAGE_MISMATCH
             after = _read_live()
             after_email = blob_email(after)
-            if (
-                after is not None
-                and after_email is not None
-                and after_email.lower() == live_lower
-                and live_lower in saved_lower
-            ):
-                macos_keychain.set_password(
-                    STORE_SERVICE, _stored_email(saved, live_email), after
-                )
+            if after is not None and _same_email(after_email, live_email):
+                # The active account's token may have refreshed during the
+                # read. Use that live value both for the saved blob and for the
+                # restore backup the inactive pass writes back later.
+                live = after
+                if live_lower in saved_lower:
+                    macos_keychain.set_password(
+                        STORE_SERVICE, _stored_email(saved, live_email), after
+                    )
+            else:
+                # The live item now belongs to some other account: keep the
+                # externally written value, stop swapping, and do not label
+                # the active row with usage we can no longer vouch for.
+                external_change = True
+                active_usage = None
+                active_error = LOGIN_CHANGED
 
         inactive_saved = [
             email
@@ -412,64 +537,103 @@ def list_usage(
         ]
         inactive_results: dict[str, tuple[gemini_usage.GeminiUsage | None, str | None]] = {}
         if inactive_saved:
-            restore_value = live
-            _begin_swap(live)
-            try:
+            if external_change or not can_start_swap():
+                reason = LOGIN_CHANGED if external_change else BUDGET_EXHAUSTED
                 for email in inactive_saved:
-                    usage: gemini_usage.GeminiUsage | None = None
-                    row_error: str | None = None
-                    try:
-                        blob = macos_keychain.get_password(STORE_SERVICE, email)
-                    except macos_keychain.KEYCHAIN_ERRORS as e:
-                        blob = None
-                        row_error = str(e)
-                    if blob is None:
-                        if row_error is None:
-                            row_error = (
-                                "The saved Antigravity login is missing. "
-                                "Add the account again."
-                            )
-                        inactive_results[email.lower()] = (None, row_error)
-                        continue
-                    try:
-                        _write_live(blob)
+                    inactive_results[email.lower()] = (None, reason)
+            else:
+                restore_value = live
+                _begin_swap(restore_value)
+                try:
+                    for index, email in enumerate(inactive_saved):
+                        if not can_start_swap():
+                            for rest in inactive_saved[index:]:
+                                inactive_results[rest.lower()] = (
+                                    None,
+                                    BUDGET_EXHAUSTED,
+                                )
+                            break
+                        usage: gemini_usage.GeminiUsage | None = None
+                        row_error: str | None = None
                         try:
-                            usage = gemini_usage.get_antigravity_usage(
-                                agy_path=agy_path,
-                                timeout_s=timeout_s,
-                                runner=runner,
+                            blob = macos_keychain.get_password(
+                                STORE_SERVICE, email
                             )
-                        except gemini_usage.GeminiUsageError as e:
-                            row_error = str(e)
-                        after = _read_live()
-                        after_email = blob_email(after)
-                        if (
-                            after is not None
-                            and after_email is not None
-                            and after_email.lower() == email.lower()
+                        except macos_keychain.KEYCHAIN_ERRORS:
+                            blob = None
+                            row_error = SAVED_LOGIN_UNREADABLE
+                        if blob is None:
+                            if row_error is None:
+                                row_error = SAVED_LOGIN_MISSING
+                            inactive_results[email.lower()] = (None, row_error)
+                            continue
+                        stored_email = blob_email(blob)
+                        if not _same_email(
+                            stored_email, email
                         ):
-                            macos_keychain.set_password(STORE_SERVICE, email, after)
-                        elif (
-                            after is not None
-                            and after_email is not None
-                            and live_lower is not None
-                            and after_email.lower() == live_lower
-                        ):
-                            # agy rewrote the live account's token while we were
-                            # reading this one; the quota we just read belongs to
-                            # neither the saved row nor the live one reliably.
-                            restore_value = after
+                            # A stored keychain item must never be installed for
+                            # a different account, or its quota would be
+                            # attributed to the wrong row.
+                            inactive_results[email.lower()] = (
+                                None,
+                                SAVED_LOGIN_MISMATCH,
+                            )
+                            continue
+                        effective = call_timeout()
+                        if effective is None or effective < timeout_s:
+                            for rest in inactive_saved[index:]:
+                                inactive_results[rest.lower()] = (
+                                    None,
+                                    BUDGET_EXHAUSTED,
+                                )
+                            break
+                        try:
+                            _write_live(blob)
+                            try:
+                                usage = gemini_usage.get_antigravity_usage(
+                                    agy_path=agy_path,
+                                    timeout_s=effective,
+                                    runner=runner,
+                                )
+                            except gemini_usage.GeminiUsageError as e:
+                                row_error = _safe_usage_error(e)
+                            after = _read_live()
+                            after_email = blob_email(after)
+                            if after is not None and _same_email(
+                                after_email, email
+                            ):
+                                if usage is not None and not _same_email(
+                                    usage.email, email
+                                ):
+                                    usage = None
+                                    row_error = USAGE_MISMATCH
+                                else:
+                                    macos_keychain.set_password(
+                                        STORE_SERVICE, email, after
+                                    )
+                            else:
+                                # agy rewrote the live item (to the original
+                                # live account or a third one) while we were
+                                # reading this row. Keep that value, reject the
+                                # quota, and stop starting further swaps.
+                                if after_email is not None:
+                                    restore_value = after
+                                usage = None
+                                row_error = LOGIN_CHANGED
+                                external_change = True
+                        except macos_keychain.KEYCHAIN_ERRORS:
                             usage = None
-                            row_error = (
-                                "Antigravity changed its login while this account "
-                                "was being read. Refresh to try again."
-                            )
-                    except macos_keychain.KEYCHAIN_ERRORS as e:
-                        usage = None
-                        row_error = str(e)
-                    inactive_results[email.lower()] = (usage, row_error)
-            finally:
-                _end_swap(restore_value)
+                            row_error = SAVED_LOGIN_UNREADABLE
+                        inactive_results[email.lower()] = (usage, row_error)
+                        if external_change:
+                            for rest in inactive_saved[index + 1 :]:
+                                inactive_results[rest.lower()] = (
+                                    None,
+                                    LOGIN_CHANGED,
+                                )
+                            break
+                finally:
+                    _end_swap(restore_value)
 
         rows: list[AccountRow] = []
         for email, is_saved in order:
@@ -487,10 +651,7 @@ def list_usage(
             else:
                 usage, row_error = inactive_results.get(
                     email.lower(),
-                    (
-                        None,
-                        "The saved Antigravity login is missing. Add the account again.",
-                    ),
+                    (None, SAVED_LOGIN_MISSING),
                 )
                 rows.append(
                     AccountRow(
