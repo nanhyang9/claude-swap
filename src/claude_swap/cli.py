@@ -838,7 +838,7 @@ def _snapshot_command(argv: list[str]) -> None:
 
 def _gemini_command(argv: list[str]) -> None:
     """Handle `cswap antigravity|agy|gemini [--json]`: show Antigravity quota."""
-    if argv and argv[0] in ("list", "add", "login", "remove"):
+    if argv and argv[0] in ("list", "add", "login", "remove", "sync"):
         _antigravity_accounts_command(argv[0], argv[1:])
         return
     parser = argparse.ArgumentParser(
@@ -894,7 +894,7 @@ def _gemini_command(argv: list[str]) -> None:
 
 
 def _antigravity_accounts_command(sub: str, argv: list[str]) -> None:
-    """Handle `cswap antigravity list|add|login|remove`."""
+    """Handle `cswap antigravity list|add|login|remove|sync`."""
     from claude_swap import antigravity_accounts
     from claude_swap import gemini_usage
 
@@ -980,6 +980,39 @@ def _antigravity_accounts_command(sub: str, argv: list[str]) -> None:
             print(f"Added Antigravity account {email}.")
         else:
             print(f"Updated saved Antigravity login for {email}.")
+        return
+
+    if sub == "sync":
+        parser.add_argument("--account", required=True, metavar="ID")
+        parser.add_argument("--email", required=True, metavar="EMAIL")
+        parser.add_argument("--json", action="store_true", help="Emit JSON")
+        parser.add_argument(
+            "--agy-path",
+            metavar="PATH",
+            help="Path to the Antigravity CLI (`agy`) executable",
+        )
+        args = parser.parse_args(argv)
+        try:
+            from claude_swap.antigravity_sync import sync
+
+            result = sync(args.account, args.email, agy_path=args.agy_path)
+        except ClaudeSwitchError as e:
+            if args.json:
+                print(json.dumps(error_envelope(e), indent=2))
+            else:
+                error(f"Error: {e}")
+            sys.exit(1)
+        except KeyboardInterrupt:
+            print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+            sys.exit(130)
+
+        if args.json:
+            print(json.dumps(result.to_json(), indent=2))
+            return
+        print(
+            f"Synced Antigravity account {result.email} "
+            f"(Orca ID {result.account_id})."
+        )
         return
 
     # sub == "remove"
@@ -1666,6 +1699,7 @@ Commands:
   %(prog)s snapshot --providers LIST  collect providers in one JSON envelope
   %(prog)s antigravity list           show every saved Antigravity account's quota
   %(prog)s antigravity login          sign in to another Antigravity account and save it
+  %(prog)s antigravity sync --account ID --email EMAIL  switch Orca and agy together
   %(prog)s remove <num|email>         remove an account
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
