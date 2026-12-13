@@ -78,8 +78,7 @@ working on it is not something claude-swap is tested for.
 - **Click the icon**: the panel opens under it. The active account is
   expanded; click any other account to expand it.
 - **Header** (always visible): Refresh, Settings, Quit. Refresh re-reads
-  cswap now; Claude usage is still paced by cswap (an account is fetched at
-  most every few minutes), ChatGPT usage is fetched again immediately.
+  all enabled services immediately. Provider limits and account locks still apply.
 - **Add account**: opens Terminal, runs `claude auth login` (sign in in the
   browser with the account to add) and imports the login with `cswap add`.
   The current login is saved first so it is not lost. Claude Code stays
@@ -109,7 +108,33 @@ keys have no plan quota. The app therefore adds accounts by signing in; tokens
 and API keys can still be added from the command line with
 `cswap setup-token`, and switch like any other account.
 
-The panel re-reads cswap every 60 seconds and ChatGPT every 5 minutes.
+## Background refresh
+
+The app normally checks Claude every 3 minutes, ChatGPT every 5 minutes
+and all enabled Antigravity accounts together every 10 minutes. Claude can
+request 1-minute checks during urgent periods. Rate limits take priority.
+Older external CLIs without schedule data retain 1-minute Claude checks.
+Services due together share a single `cswap snapshot --json --providers
+claude,chatgpt,antigravity` invocation with only the due names included.
+
+Automatic checks pause while the display or Mac sleeps, the user session
+is inactive or the screen is locked. Lock detection uses the undocumented
+macOS screen lock and unlock notifications. If unavailable, sleep and session
+signals still work. The last resume triggers one refresh. Closing the panel
+discards unfinished edits and keeps account expansion choices for this run.
+
+## Antigravity accounts
+
+Use `cswap antigravity add` to save the current login or
+`cswap antigravity login` to sign in interactively. Reopen the panel within
+10 minutes of starting sign-in from the app to check the result.
+`cswap antigravity list --json` includes the active login even when unsaved.
+Removing an account removes only the saved copy. Collapsing a model group
+applies across cards and persists across launches.
+
+Reading saved accounts temporarily changes the login used by `agy`.
+Avoid running `agy` separately during refresh. If restoration fails, leave
+the Keychain backup and recovery marker intact for the next recovery attempt.
 
 ## Relation to `cswap menubar`
 
