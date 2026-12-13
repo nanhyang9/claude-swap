@@ -131,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.performClose(sender)
             return
         }
-        guard lifecycle.open() else { return }
+        guard statusItem?.button != nil, lifecycle.open() else { return }
         showPopover()
     }
 
@@ -144,6 +144,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         store.popoverOpened()
         NSApplication.shared.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        // AppKit can refuse a presentation without sending a close notification.
+        guard popover.isShown else {
+            popover.contentViewController = nil
+            lifecycle.didClose()
+            return
+        }
         popover.contentViewController?.view.window?.makeKey()
     }
 
