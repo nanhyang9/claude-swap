@@ -136,6 +136,22 @@ Reading saved accounts temporarily changes the login used by `agy`.
 Avoid running `agy` separately during refresh. If restoration fails, leave
 the Keychain backup and recovery marker intact for the next recovery attempt.
 
+### Switch the account for new Orca agents
+
+Open the panel and click **Switch** on the Antigravity account you want
+to use in Orca. Launch a new Orca agent after confirmation. Existing agents
+keep running and may continue to use their previous account.
+
+**ORCA** marks the account selected for new agents. **AGY** marks the
+current CLI login when several cards are present. These can differ. The menu
+bar follows the matched Orca selection, falling back to the active CLI
+account when no selection matches.
+
+The panel checks Orca on open and manual refresh. Switching requires the
+Orca app in `/Applications` and a unique matching email in both lists.
+If the button is missing, check the account in Orca and refresh the panel.
+Wait for any sign-in or recovery to finish before switching.
+
 ## Relation to `cswap menubar`
 
 `cswap menubar` is the Python (rumps) menu bar with a classic drop-down menu
