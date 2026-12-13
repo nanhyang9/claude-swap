@@ -628,3 +628,24 @@ def test_contended_list_recovers_before_first_read_after_unlock(block_real_keych
     assert len(rows) == 1 and rows[0].active and not rows[0].saved
     assert aa._read_live() == original
     assert not aa._restore_path().exists()
+
+
+def test_failed_login_restore_waits_for_next_locked_recovery(block_real_keychain, monkeypatch):
+    original = _blob("a@example.com")
+    aa._write_live(original)
+    attempts = []
+
+    def denied(value):
+        attempts.append(value)
+        raise aa.macos_keychain.KeychainError("denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(aa, "_write_live", denied)
+        with pytest.raises(aa.AntigravityAccountsError, match="could not be completed"):
+            aa.login(interactive=lambda _: 1, out=lambda _: None)
+    assert len(attempts) == 1
+    assert aa._restore_path().exists()
+    assert block_real_keychain.get_password(aa.STORE_SERVICE, aa.RESTORE_ACCOUNT) == original
+    aa.list_usage(runner=FakeAgy(block_real_keychain))
+    assert aa._read_live() == original
+    assert not aa._restore_path().exists()

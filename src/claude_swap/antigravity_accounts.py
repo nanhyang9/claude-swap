@@ -700,37 +700,30 @@ def login(
         if original is not None and orig_email is not None:
             macos_keychain.set_password(STORE_SERVICE, orig_email, original)
             _add_to_registry(orig_email)
-            out(f"Saved the current Antigravity login ({orig_email}).")
+            out("Saved the current Antigravity login.")
 
         _begin_swap(original)
-        _delete_live()
-        restored = False
+        keep_new = False
         try:
+            _delete_live()
             out("Opening the Antigravity sign-in page in your browser...")
             rc = run_interactive([str(exe), "login"])
             new = _read_live()
             new_email = blob_email(new)
-            if rc != 0 or new_email is None:
-                _end_swap(original)
-                restored = True
+            if rc != 0 or new_email is None or new is None:
                 raise AntigravityAccountsError(
                     "Antigravity sign-in did not finish, so nothing was added."
                 )
-            assert new is not None  # guaranteed by new_email
             macos_keychain.set_password(STORE_SERVICE, new_email, new)
             created = _add_to_registry(new_email)
-            if original is not None and (
-                orig_email is None or orig_email.lower() != new_email.lower()
-            ):
-                _end_swap(original)
-                restored = True
-                out(f"Antigravity stays signed in to {orig_email or 'the previous login'}.")
-            else:
-                macos_keychain.delete_password(STORE_SERVICE, RESTORE_ACCOUNT)
+            keep_new = original is None or _same_email(orig_email, new_email)
+        finally:
+            if keep_new:
                 _restore_path().unlink(missing_ok=True)
-                restored = True
-            return new_email, created
-        except BaseException:
-            if not restored:
+                macos_keychain.delete_password(STORE_SERVICE, RESTORE_ACCOUNT)
+            else:
+                # A failed restore leaves recovery to the next locked operation.
                 _end_swap(original)
-            raise
+        if not keep_new:
+            out("Antigravity stays signed in to the previous account.")
+        return new_email, created
