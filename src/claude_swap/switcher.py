@@ -124,6 +124,39 @@ _FETCH_STAGGER_S = 0.25
 _USAGE_AGE_NOTE_S = poll_policy.SERVE_TTL_S
 
 
+def claude_schedule(
+    entry: UsageEntry,
+    now: float,
+) -> dict[str, object] | None:
+    """The active account's polling schedule as optional JSON metadata.
+
+    ``urgent`` mirrors the plan the collector already persisted: the cadence
+    is exactly :data:`poll_policy.URGENT_INTERVAL_S` and no recent 429 is
+    suppressing it. ``retryNotBefore`` is a server/pacing restriction
+    (the live failure backoff or post-429 plan), distinct from the normal
+    ``next_poll_at`` — a caller must not reverse urgent mode out of jitter.
+    Returns ``None`` when the account has no plan or restriction to report.
+    """
+    urgent = bool(
+        entry.poll_interval_s is not None
+        and entry.poll_interval_s == poll_policy.URGENT_INTERVAL_S
+        and not entry.recent_429(now)
+        and not entry.in_backoff(now)
+    )
+    restrictions: list[float] = []
+    if entry.backoff_until is not None and entry.backoff_until > now:
+        restrictions.append(entry.backoff_until)
+    if entry.recent_429(now) and entry.next_poll_at is not None:
+        restrictions.append(entry.next_poll_at)
+    retry_not_before = max(restrictions) if restrictions else None
+    if entry.poll_interval_s is None and retry_not_before is None:
+        return None
+    schedule: dict[str, object] = {"urgent": urgent}
+    if retry_not_before is not None and retry_not_before > now:
+        schedule["retryNotBefore"] = retry_not_before
+    return schedule
+
+
 def _pace_marker(window: dict, fetched_at: float | None) -> str:
     """"  (ahead of pace)" when a weekly window is meaningfully ahead of pace, else ""."""
     result = pace.compute_pace(window, fetched_at=fetched_at)
@@ -5877,6 +5910,12 @@ class ClaudeAccountSwitcher:
             "activeAccountNumber": active_num,
             "accounts": accounts,
         }
+        # Additive: the active account's poll plan (urgent / retryNotBefore) so a
+        # scheduler can honor it without re-deriving cadence from jittered times.
+        if active_num is not None:
+            schedule = claude_schedule(entries[str(active_num)], now)
+            if schedule is not None:
+                payload["schedule"] = schedule
         # Additive fields (absent when clean) — never printed warnings; the
         # JSON contract keeps stdout a single machine-readable object.
         dup_warnings = self._duplicate_account_warnings(accounts_info)

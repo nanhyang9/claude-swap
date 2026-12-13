@@ -32,6 +32,7 @@ from claude_swap.settings import (
     load_ui_settings,
     load_update_settings,
 )
+from claude_swap.snapshot import SnapshotError, snapshot
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 
@@ -798,6 +799,41 @@ def _chatgpt_command(argv: list[str]) -> None:
     print(f"{bolded('ChatGPT')} {who}{plan}")
     for line in format_usage_lines(usage):
         print(f"  {line}")
+
+
+def _snapshot_command(argv: list[str]) -> None:
+    """Handle `cswap snapshot --providers claude,chatgpt,antigravity`.
+
+    Prints one version-1 JSON envelope to stdout. Provider failures are
+    encoded per item (exit 0); only an invalid request exits non-zero.
+    """
+    parser = argparse.ArgumentParser(
+        prog=f"{_prog_name()} snapshot",
+        description=(
+            "Collect several providers' usage in one process and print the "
+            "version-1 JSON envelope. Each provider uses the same data path "
+            "as its individual command."
+        ),
+    )
+    parser.add_argument("--json", action="store_true", help="Emit JSON")
+    parser.add_argument(
+        "--providers",
+        required=True,
+        metavar="LIST",
+        help="Comma-separated subset of: claude,chatgpt,antigravity",
+    )
+    args = parser.parse_args(argv)
+
+    names = [part.strip() for part in args.providers.split(",")]
+    try:
+        envelope = snapshot(names)
+    except SnapshotError as exc:
+        print(json.dumps(error_envelope(exc), indent=2))
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+        sys.exit(130)
+    print(json.dumps(envelope, indent=2))
 
 
 def _gemini_command(argv: list[str]) -> None:
@@ -1593,6 +1629,9 @@ def main() -> None:
     if argv and argv[0] in ("chatgpt", "codex"):
         _chatgpt_command(argv[1:])
         return
+    if argv and argv[0] == "snapshot":
+        _snapshot_command(argv[1:])
+        return
     if argv and argv[0] in ("gemini", "antigravity", "agy"):
         _gemini_command(argv[1:])
         return
@@ -1624,6 +1663,7 @@ Commands:
   %(prog)s setup-token [--new]        add via `claude setup-token` (new or existing)
   %(prog)s chatgpt                    show ChatGPT (Codex) plan usage
   %(prog)s antigravity                show Antigravity (Gemini) plan quota
+  %(prog)s snapshot --providers LIST  collect providers in one JSON envelope
   %(prog)s antigravity list           show every saved Antigravity account's quota
   %(prog)s antigravity login          sign in to another Antigravity account and save it
   %(prog)s remove <num|email>         remove an account
