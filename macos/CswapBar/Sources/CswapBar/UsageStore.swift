@@ -3,13 +3,14 @@ import ServiceManagement
 
 /// Holds what the popover shows and refreshes it from cswap in the background.
 ///
-/// The 60-second timer only re-reads cswap's view: cswap's own usage store
-/// decides whether any account is actually fetched from Anthropic (every
-/// 1–10 minutes depending on the account), so polling here never adds API
-/// pressure beyond what `cswap list` itself allows.
+/// `PollScheduler` owns every automatic deadline (Claude 180s, ChatGPT 300s,
+/// Antigravity 600s; Claude 60s while urgent or on a legacy CLI). cswap's usage
+/// store still decides whether a call actually reaches Anthropic, so polling
+/// never adds API pressure beyond what `cswap list` itself allows.
 ///
-/// All state is mutated on the main thread: the timer fires on the main run
-/// loop, and background work hands its results back with `MainActor.run`.
+/// All state is mutated on the main thread: the one-shot timer fires on the
+/// main run loop, and background work hands its results back with
+/// `MainActor.run`.
 final class UsageStore: ObservableObject {
     @Published private(set) var accounts: [Account] = []
     @Published private(set) var errorMessage: String?
@@ -50,14 +51,14 @@ final class UsageStore: ObservableObject {
     @Published var showChatGPT: Bool {
         didSet {
             UserDefaults.standard.set(showChatGPT, forKey: Self.showChatGPTKey)
-            if showChatGPT { refresh(forceChatGPT: true) }
+            scheduler.setEnabled(.chatgpt, showChatGPT)
         }
     }
 
     @Published var showGemini: Bool {
         didSet {
             UserDefaults.standard.set(showGemini, forKey: Self.showGeminiKey)
-            if showGemini { refresh(forceGemini: true) }
+            scheduler.setEnabled(.antigravity, showGemini)
         }
     }
 
@@ -105,10 +106,13 @@ final class UsageStore: ObservableObject {
     func popoverOpened() {
         openCount += 1
         clearMessages()
-        // Right after an Antigravity sign-in was started in Terminal, read the
-        // account list on every open so the new account shows up promptly.
+        // Claude always, services already due, and Antigravity while a
+        // Terminal sign-in is recent. No extra repeating timer for sign-in.
         let signInPending = antigravitySignInUntil.map { Date() < $0 } ?? false
-        refresh(forceGemini: signInPending)
+        var providers: Set<Provider> = [.claude]
+        providers.formUnion(scheduler.dueProviders(at: Date()))
+        if signInPending { providers.insert(.antigravity) }
+        scheduler.request(providers, force: true)
     }
 
     /// Until when popover opens re-read Antigravity accounts (set by a sign-in).
@@ -234,17 +238,19 @@ final class UsageStore: ObservableObject {
     private static let menuBarSourcesKey = "menuBarSources"
     private static let menuBarHiddenWindowsKey = "menuBarHiddenWindows"
     private static let menuBarSpacingKey = "menuBarSpacing"
-    private let refreshInterval: TimeInterval = 60
-    private let chatgptInterval: TimeInterval = 300
-    private let geminiInterval: TimeInterval = 300
-    private var lastChatGPTFetch: Date?
-    private var lastGeminiFetch: Date?
-    private var timer: Timer?
+
+    /// Single owner of every automatic refresh deadline.
+    private let scheduler: PollScheduler
+    /// A change clicked while a fetch is still running waits for that fetch
+    /// instead of starting a second cswap process.
+    private var pendingChange: (() -> Void)?
 
     init() {
         let defaults = UserDefaults.standard
-        showChatGPT = defaults.object(forKey: Self.showChatGPTKey) as? Bool ?? true
-        showGemini = defaults.object(forKey: Self.showGeminiKey) as? Bool ?? true
+        let chatgptOn = defaults.object(forKey: Self.showChatGPTKey) as? Bool ?? true
+        let geminiOn = defaults.object(forKey: Self.showGeminiKey) as? Bool ?? true
+        showChatGPT = chatgptOn
+        showGemini = geminiOn
         if let saved = defaults.stringArray(forKey: Self.menuBarSourcesKey) {
             menuBarSources = saved
         } else {
@@ -255,10 +261,13 @@ final class UsageStore: ObservableObject {
         cswapPath = defaults.string(forKey: CswapCLI.pathDefaultsKey) ?? ""
         collapsedAntigravityGroups =
             defaults.stringArray(forKey: Self.collapsedAntigravityGroupsKey) ?? []
-        refresh()
-        timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
-            self?.refresh()
-        }
+
+        var enabled: Set<Provider> = [.claude]
+        if chatgptOn { enabled.insert(.chatgpt) }
+        if geminiOn { enabled.insert(.antigravity) }
+        scheduler = PollScheduler(enabled: enabled)
+        scheduler.onFetch = { [weak self] batch in self?.fetch(batch) }
+        scheduler.start()
     }
 
     var activeAccount: Account? { accounts.first { $0.active } }
@@ -603,68 +612,113 @@ final class UsageStore: ObservableObject {
 
     // MARK: - Refresh
 
+    /// Manual refresh from the panel: enabled services only, immediately.
+    /// The two flags keep the old view call sites working.
     func refresh(forceChatGPT: Bool = false, forceGemini: Bool = false) {
-        guard !isLoading else { return }
+        var providers: Set<Provider> = [.claude]
+        if showChatGPT { providers.insert(.chatgpt) }
+        if showGemini { providers.insert(.antigravity) }
+        let force = forceChatGPT || forceGemini
+        scheduler.request(providers, force: force)
+    }
+
+    private enum ProviderPayload {
+        case claude(AccountList)
+        case chatgpt(ChatGPTUsage)
+        case antigravity(AntigravityAccountList)
+
+        var schedule: ClaudeSchedule? {
+            if case .claude(let list) = self { return list.schedule }
+            return nil
+        }
+    }
+
+    private func fetch(_ batch: PollBatch) {
         isLoading = true
-        let wantChatGPT = showChatGPT && (
-            forceChatGPT
-                || lastChatGPTFetch == nil
-                || Date().timeIntervalSince(lastChatGPTFetch ?? .distantPast) >= chatgptInterval
-        )
-        let wantGemini = showGemini && (
-            forceGemini
-                || lastGeminiFetch == nil
-                || Date().timeIntervalSince(lastGeminiFetch ?? .distantPast) >= geminiInterval
-        )
         Task.detached(priority: .utility) {
-            let list = Result(catching: { try CswapCLI.listAccounts() })
-            let gpt: Result<ChatGPTUsage, Error>? =
-                wantChatGPT ? Result(catching: { try CswapCLI.chatgptUsage() }) : nil
-            let gem: Result<AntigravityAccountList, Error>? =
-                wantGemini ? Result(catching: { try CswapCLI.antigravityAccounts() }) : nil
+            let results: [Provider: Result<ProviderPayload, Error>] = {
+                var loaded: [Provider: Result<ProviderPayload, Error>] = [:]
+                for provider in batch.providers {
+                    loaded[provider] = Result(catching: { try Self.load(provider) })
+                }
+                return loaded
+            }()
             await MainActor.run {
-                self.apply(list: list, chatgpt: gpt, gemini: gem)
+                self.finish(batch, results: results)
             }
         }
     }
 
-    private func apply(
-        list: Result<AccountList, Error>,
-        chatgpt: Result<ChatGPTUsage, Error>?,
-        gemini: Result<AntigravityAccountList, Error>?
+    private static func load(_ provider: Provider) throws -> ProviderPayload {
+        switch provider {
+        case .claude:
+            return .claude(try CswapCLI.listAccounts())
+        case .chatgpt:
+            return .chatgpt(try CswapCLI.chatgptUsage())
+        case .antigravity:
+            return .antigravity(try CswapCLI.antigravityAccounts())
+        }
+    }
+
+    private func finish(
+        _ batch: PollBatch,
+        results: [Provider: Result<ProviderPayload, Error>]
     ) {
-        switch list {
-        case .success(let result):
-            accounts = result.accounts
+        isLoading = false
+        let now = Date()
+        var outcomes: [Provider: PollResult] = [:]
+        for provider in batch.providers {
+            switch results[provider] {
+            case .success(let payload):
+                outcomes[provider] = PollResult(
+                    succeeded: true, schedule: payload.schedule
+                )
+            case .failure, .none:
+                outcomes[provider] = PollResult(succeeded: false)
+            }
+        }
+
+        let accepted = scheduler.complete(batch: batch, results: outcomes, at: now)
+        for provider in batch.providers where accepted.contains(provider) {
+            guard let result = results[provider] else { continue }
+            apply(provider, result, at: now)
+        }
+
+        // A change clicked during this fetch waited for it; run it now.
+        if let change = pendingChange {
+            pendingChange = nil
+            change()
+        }
+    }
+
+    private func apply(
+        _ provider: Provider,
+        _ result: Result<ProviderPayload, Error>,
+        at date: Date
+    ) {
+        switch (provider, result) {
+        case (.claude, .success(.claude(let list))):
+            accounts = list.accounts
             errorMessage = nil
-            lastUpdated = Date()
-        case .failure(let error):
+            lastUpdated = date
+        case (.claude, .failure(let error)):
             // Keep the last good list on screen; just report the failure.
             errorMessage = error.localizedDescription
+        case (.chatgpt, .success(.chatgpt(let usage))):
+            chatgpt = usage
+            chatgptError = nil
+        case (.chatgpt, .failure(let error)):
+            chatgpt = nil
+            chatgptError = error.localizedDescription
+        case (.antigravity, .success(.antigravity(let list))):
+            antigravityAccounts = list.accounts
+            geminiError = nil
+        case (.antigravity, .failure(let error)):
+            antigravityAccounts = []
+            geminiError = error.localizedDescription
+        default:
+            break
         }
-        if let chatgpt {
-            lastChatGPTFetch = Date()
-            switch chatgpt {
-            case .success(let usage):
-                self.chatgpt = usage
-                chatgptError = nil
-            case .failure(let error):
-                self.chatgpt = nil
-                chatgptError = error.localizedDescription
-            }
-        }
-        if let gemini {
-            lastGeminiFetch = Date()
-            switch gemini {
-            case .success(let list):
-                antigravityAccounts = list.accounts
-                geminiError = nil
-            case .failure(let error):
-                antigravityAccounts = []
-                geminiError = error.localizedDescription
-            }
-        }
-        isLoading = false
     }
 
     // MARK: - Actions
@@ -676,34 +730,36 @@ final class UsageStore: ObservableObject {
 
     func switchTo(_ account: Account) {
         perform("Switching to \(account.displayName)…",
-                success: "Switched to \(account.displayName).") {
+                success: "Switched to \(account.displayName).", refresh: [.claude]) {
             try CswapCLI.switchTo(account.number)
         }
     }
 
     func switchToBest() {
         perform("Switching to the account with the most quota…",
-                success: "Switched to the account with the most quota left.") {
+                success: "Switched to the account with the most quota left.",
+                refresh: [.claude]) {
             try CswapCLI.switchBest()
         }
     }
 
     func removeAccount(_ account: Account) {
         perform("Removing \(account.displayName)…",
-                success: "Removed \(account.displayName).") {
+                success: "Removed \(account.displayName).", refresh: [.claude]) {
             try CswapCLI.removeAccount(account.number)
         }
     }
 
     func removeAntigravityAccount(_ email: String) {
-        perform("Removing \(email)…", success: "Removed \(email).", forceGemini: true) {
+        perform("Removing \(email)…", success: "Removed \(email).",
+                refresh: [.antigravity]) {
             try CswapCLI.removeAntigravityAccount(email)
         }
     }
 
     func addCurrentLogin(completion: @escaping (Bool) -> Void) {
         perform("Adding the current Claude Code login…", success: "Account saved.",
-                completion: completion) {
+                completion: completion, refresh: [.claude]) {
             try CswapCLI.addCurrentLogin()
         }
     }
@@ -737,26 +793,40 @@ final class UsageStore: ObservableObject {
         _ message: String,
         success: String? = nil,
         completion: ((Bool) -> Void)? = nil,
-        forceGemini: Bool = false,
+        refresh providers: Set<Provider> = [.claude],
         _ action: @escaping () throws -> Void
     ) {
         guard busyMessage == nil else { return }
         clearMessages()
         busyMessage = message
-        Task.detached(priority: .userInitiated) {
-            let result = Result(catching: action)
-            await MainActor.run {
-                self.busyMessage = nil
-                switch result {
-                case .success:
-                    self.noticeMessage = success
-                    completion?(true)
-                case .failure(let error):
-                    self.errorMessage = error.localizedDescription
-                    completion?(false)
+        // Changes and fetches are serialized: no batch starts while the
+        // change runs, and responses started before it are discarded.
+        scheduler.beginChange(invalidating: providers)
+
+        let run = { [weak self] in
+            guard let self else { return }
+            Task.detached(priority: .userInitiated) {
+                let result = Result(catching: action)
+                await MainActor.run {
+                    self.busyMessage = nil
+                    switch result {
+                    case .success:
+                        self.noticeMessage = success
+                        completion?(true)
+                    case .failure(let error):
+                        self.errorMessage = error.localizedDescription
+                        completion?(false)
+                    }
+                    self.scheduler.request(providers, force: true)
+                    self.scheduler.endChange()
                 }
-                self.refresh(forceGemini: forceGemini)
             }
+        }
+
+        if scheduler.isFetching {
+            pendingChange = run
+        } else {
+            run()
         }
     }
 

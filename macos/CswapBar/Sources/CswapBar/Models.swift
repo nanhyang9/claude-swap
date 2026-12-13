@@ -104,9 +104,20 @@ struct Account: Decodable, Identifiable, Hashable {
     }
 }
 
+/// Optional cadence metadata for the active Claude account, exposed next to
+/// the account list by newer cswap builds. `urgent` comes from poll_policy's
+/// plan; `retryNotBefore` is a UTC Unix timestamp when a 429/longer limit
+/// forbids the next fetch. Absent on older CLIs, where the app keeps the
+/// legacy 60-second check.
+struct ClaudeSchedule: Codable, Hashable {
+    let urgent: Bool
+    let retryNotBefore: Double?
+}
+
 struct AccountList: Decodable {
     let activeAccountNumber: Int?
     let accounts: [Account]
+    let schedule: ClaudeSchedule?
 }
 
 struct CLIErrorEnvelope: Decodable {
