@@ -235,6 +235,7 @@ struct ContentView: View {
                 lastSuccess: store.chatgptLastSuccess
             )
         case .antigravity(let account):
+            let orcaAccount = store.orcaAccount(forEmail: account.email)
             GeminiCard(
                 usage: account.usage,
                 error: account.error,
@@ -244,6 +245,14 @@ struct ContentView: View {
                 canRemove: account.saved && account.email != nil,
                 actionsDisabled: store.busyMessage != nil,
                 lastSuccess: nil,
+                orcaSelected: store.isOrcaSelected(email: account.email),
+                canSwitchToOrca: orcaAccount != nil
+                    && !store.isOrcaSelected(email: account.email),
+                onSwitchOrca: {
+                    if let email = account.email, let orcaAccount {
+                        store.switchOrcaAccount(to: email, expectedID: orcaAccount.id)
+                    }
+                },
                 onRemove: {
                     if let email = account.email { store.removeAntigravityAccount(email) }
                 }
@@ -258,6 +267,9 @@ struct ContentView: View {
                 canRemove: false,
                 actionsDisabled: true,
                 lastSuccess: store.geminiLastSuccess,
+                orcaSelected: false,
+                canSwitchToOrca: false,
+                onSwitchOrca: {},
                 onRemove: {}
             )
         }
@@ -657,6 +669,9 @@ struct GeminiCard: View {
     let canRemove: Bool
     let actionsDisabled: Bool
     let lastSuccess: Date?
+    let orcaSelected: Bool
+    let canSwitchToOrca: Bool
+    let onSwitchOrca: () -> Void
     let onRemove: () -> Void
 
     @EnvironmentObject private var store: UsageStore
@@ -678,15 +693,19 @@ struct GeminiCard: View {
                     Pill(text: plan.uppercased(), color: Theme.activeAccent)
                 }
                 if showsActive && isActive {
-                    Pill(text: "ACTIVE", color: Theme.activeAccent)
+                    Pill(text: "AGY", color: Theme.activeAccent)
+                }
+                if orcaSelected {
+                    Pill(text: "ORCA", color: Theme.success)
                 }
                 Spacer()
-                if let email = displayEmail {
-                    Text(verbatim: email)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                if canSwitchToOrca {
+                    Button("Switch") { onSwitchOrca() }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .font(.system(size: 10))
+                        .help("Use this account for new Orca agents")
+                        .disabled(actionsDisabled)
                 }
                 if canRemove {
                     Button {
@@ -699,6 +718,13 @@ struct GeminiCard: View {
                     .help("Remove this Antigravity account from Claude Swap")
                     .disabled(actionsDisabled)
                 }
+            }
+            if let email = displayEmail {
+                Text(verbatim: email)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
             if let usage {
                 if usage.buckets.isEmpty {

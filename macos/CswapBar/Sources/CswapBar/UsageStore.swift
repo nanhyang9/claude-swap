@@ -43,9 +43,25 @@ final class UsageStore: ObservableObject {
     /// Last time Antigravity fetched successfully, kept across a later failure.
     @Published private(set) var geminiLastSuccess: Date?
 
-    /// The account agy is signed in to (menu bar items follow it).
+    /// Accounts Orca offers for new agents, and the one it currently selects.
+    @Published private var orcaSnapshot: OrcaAccounts.Snapshot?
+
     var gemini: GeminiUsage? {
-        (antigravityAccounts.first { $0.active } ?? antigravityAccounts.first)?.usage
+        if let selected = antigravityAccounts.first(where: { isOrcaSelected(email: $0.email) }) {
+            return selected.usage
+        }
+        return (antigravityAccounts.first { $0.active } ?? antigravityAccounts.first)?.usage
+    }
+
+    func orcaAccount(forEmail email: String?) -> OrcaAccounts.Account? {
+        guard let orcaSnapshot, let email else { return nil }
+        let matches = orcaSnapshot.accounts.filter { $0.matches(email: email) }
+        return matches.count == 1 ? matches[0] : nil
+    }
+
+    func isOrcaSelected(email: String?) -> Bool {
+        guard let account = orcaAccount(forEmail: email) else { return false }
+        return account.id == orcaSnapshot?.selectedAccountId
     }
 
     /// Antigravity model groups folded in every account card, by group name.
@@ -77,6 +93,7 @@ final class UsageStore: ObservableObject {
         didSet {
             UserDefaults.standard.set(showGemini, forKey: Self.showGeminiKey)
             scheduler.setEnabled(.antigravity, showGemini)
+            if showGemini { refreshOrcaAccounts() } else { clearOrcaState() }
         }
     }
 
@@ -144,10 +161,59 @@ final class UsageStore: ObservableObject {
         providers.formUnion(scheduler.dueProviders(at: Date()))
         if signInPending { providers.insert(.antigravity) }
         scheduler.request(providers, force: true)
+        if showGemini { refreshOrcaAccounts() }
     }
 
     /// Until when popover opens re-read Antigravity accounts (set by a sign-in).
     private var antigravitySignInUntil: Date?
+
+    // MARK: - Orca agent accounts
+
+    /// Reads Orca only when the panel opens (or the user refreshes), never on
+    /// an automatic timer and never while the panel is closed.
+    private func refreshOrcaAccounts() {
+        guard showGemini, busyMessage == nil else { return }
+        guard orca.isInstalled else {
+            clearOrcaState()
+            return
+        }
+        guard !orcaQueryInFlight else { return }
+        orcaQueryInFlight = true
+        orcaQueryGeneration += 1
+        let generation = orcaQueryGeneration
+        let orca = self.orca
+        Task.detached(priority: .utility) {
+            let result = Result { try orca.list() }
+            await MainActor.run {
+                self.finishOrcaQuery(result, generation: generation)
+            }
+        }
+    }
+
+    private func finishOrcaQuery(
+        _ result: Result<OrcaAccounts.Snapshot, Error>, generation: Int
+    ) {
+        guard generation == orcaQueryGeneration else { return }
+        orcaQueryInFlight = false
+        switch result {
+        case .success(let snapshot):
+            applyOrcaSnapshot(snapshot)
+        case .failure:
+            clearOrcaState()
+        }
+    }
+
+    private func applyOrcaSnapshot(_ snapshot: OrcaAccounts.Snapshot) {
+        orcaQueryGeneration += 1
+        orcaQueryInFlight = false
+        if showGemini { orcaSnapshot = snapshot }
+    }
+
+    private func clearOrcaState() {
+        orcaQueryGeneration += 1
+        orcaQueryInFlight = false
+        orcaSnapshot = nil
+    }
 
     /// Panel card order chosen by dragging: Account.orderKey values, plus
     /// `chatgptSource` / `geminiSource` for those cards. The stored name
@@ -276,7 +342,13 @@ final class UsageStore: ObservableObject {
     /// instead of starting a second cswap process.
     private var pendingChange: (() -> Void)?
 
-    init() {
+    private let orca: OrcaAccounts
+    /// Ignore old list responses after switching or disabling Antigravity.
+    private var orcaQueryGeneration = 0
+    private var orcaQueryInFlight = false
+
+    init(orca: OrcaAccounts = OrcaAccounts()) {
+        self.orca = orca
         let defaults = UserDefaults.standard
         let chatgptOn = defaults.object(forKey: Self.showChatGPTKey) as? Bool ?? true
         let geminiOn = defaults.object(forKey: Self.showGeminiKey) as? Bool ?? true
@@ -651,6 +723,7 @@ final class UsageStore: ObservableObject {
         if showGemini { providers.insert(.antigravity) }
         let force = forceChatGPT || forceGemini
         scheduler.request(providers, force: force)
+        if forceGemini { refreshOrcaAccounts() }
     }
 
     /// Screen lock/sleep signals from `ActivityMonitor`. Automatic polls stay
@@ -767,6 +840,25 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    /// Changes the account Orca uses for new agents. The command runs through
+    /// the same serialized change path as the other account actions.
+    func switchOrcaAccount(to email: String, expectedID: String) {
+        guard busyMessage == nil, showGemini else { return }
+        orcaQueryGeneration += 1
+        orcaQueryInFlight = false
+        perform("Switching the Orca account…",
+                success: "New Orca agents will use the selected account.",
+                completion: { [weak self] succeeded in
+                    if !succeeded { self?.refreshOrcaAccounts() }
+                },
+                refresh: [.antigravity],
+                onResult: { [weak self] snapshot in
+                    self?.applyOrcaSnapshot(snapshot)
+                }) {
+            try self.orca.select(expectedID: expectedID, email: email)
+        }
+    }
+
     func removeAccount(_ account: Account) {
         perform("Removing \(account.displayName)…",
                 success: "Removed \(account.displayName).", refresh: [.claude],
@@ -819,13 +911,14 @@ final class UsageStore: ObservableObject {
         }
     }
 
-    private func perform(
+    private func perform<T>(
         _ message: String,
         success: String? = nil,
         completion: ((Bool) -> Void)? = nil,
         refresh providers: Set<Provider> = [.claude],
         onSuccess: (() -> Void)? = nil,
-        _ action: @escaping () throws -> Void
+        onResult: ((T) -> Void)? = nil,
+        _ action: @escaping () throws -> T
     ) {
         guard busyMessage == nil else { return }
         clearMessages()
@@ -841,8 +934,9 @@ final class UsageStore: ObservableObject {
                 await MainActor.run {
                     self.busyMessage = nil
                     switch result {
-                    case .success:
+                    case .success(let value):
                         onSuccess?()
+                        onResult?(value)
                         self.noticeMessage = success
                         completion?(true)
                     case .failure(let error):
