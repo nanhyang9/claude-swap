@@ -247,6 +247,13 @@ def _same_email(left: str | None, right: str | None) -> bool:
     )
 
 
+def _usage_mismatch(usage: gemini_usage.GeminiUsage | None, expected: str) -> bool:
+    # agy may omit email. The live Keychain identity is checked separately.
+    return usage is not None and usage.email is not None and not _same_email(
+        usage.email, expected
+    )
+
+
 def _safe_usage_error(exc: BaseException) -> str:
     """Map a provider failure to fixed text without echoing stderr or tokens."""
     text = str(exc).lower()
@@ -505,9 +512,7 @@ def list_usage(
                     )
                 except gemini_usage.GeminiUsageError as e:
                     active_error = _safe_usage_error(e)
-                if active_usage is not None and not _same_email(
-                    active_usage.email, live_email
-                ):
+                if _usage_mismatch(active_usage, live_email):
                     # Never display another account's quota under this row.
                     active_usage = None
                     active_error = USAGE_MISMATCH
@@ -602,9 +607,7 @@ def list_usage(
                             if after is not None and _same_email(
                                 after_email, email
                             ):
-                                if usage is not None and not _same_email(
-                                    usage.email, email
-                                ):
+                                if _usage_mismatch(usage, email):
                                     usage = None
                                     row_error = USAGE_MISMATCH
                                 else:

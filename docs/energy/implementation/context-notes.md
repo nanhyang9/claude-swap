@@ -26,3 +26,8 @@ Swift 시험 18개 통과. 실제 타이머 오차와 실행 시간이 0인 가�
 새 snapshot에 활성 계획이 없는 경우도 일반 180초임을 명시했다. 잠금 경합 동안 조회하지 않고 중단된 교체를 다음 잠금에서 먼저 복구하는 시험을 추가했다. 대화형 로그인 실패 후 복원까지 실패하면 두 번 쓰던 현상을 재현해 finally에서 한 번만 복원한다. 사용자에게 보이는 명령 출력과 측정·오류 기록을 구분했다.
 
 최종 c1b4322에서 uv run --group dev pytest -q 3072 통과, 4 건너뜀, 기존 pytest 클래스 fixture 경고 3건. 계정·앱 계약·통합 조회 세 파일은 60 통과. swift test --package-path macos/CswapBar 53 통과. swift build --package-path macos/CswapBar -c release와 macos/CswapBar/build-app.sh 성공. 앱 85 MB, codesign --verify --deep --strict 및 번들 Python -I -B로 실제 CLI와 세 모의 제공자의 통합 응답 확인. git diff --check와 421d5f4 조상 검사 통과. 설치, 실계정 변경, 푸시는 하지 않았다.
+
+## 로그인 후 사용량 누락
+실제 agy 로그인과 조회가 성공했으나 사용량 데이터의 이메일이 비어 있었다. 응답의 선택 필드와 Keychain의 필수 계정 일치 검증을 구분한다.
+
+활성·비활성 계정의 이메일 누락은 허용하고 다른 이메일과 Keychain 변경은 거부한다. Python 전체 3074개 통과, 4개 건너뜀. Swift의 임시 PID 파일이 없어서 시간 제한 시험이 한 번 실패했고 변경 없이 전체 53개가 이후 3회 연속 통과했다. 설치된 번들의 snapshot을 실제 Swift 디코더에 연결해 오류 없이 그룹 2개와 사용량 항목 4개를 확인했다. 앱 재시작 전후의 전력 측정은 별도 그룹으로 구분한다.

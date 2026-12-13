@@ -649,3 +649,21 @@ def test_failed_login_restore_waits_for_next_locked_recovery(block_real_keychain
     aa.list_usage(runner=FakeAgy(block_real_keychain))
     assert aa._read_live() == original
     assert not aa._restore_path().exists()
+
+
+@pytest.mark.parametrize("reported", [None, "other@example.com"])
+def test_usage_optional_email_with_verified_keychain(block_real_keychain, reported):
+    store = block_real_keychain
+    original = _blob("a@example.com")
+    aa._write_live(original)
+    store.set_password(aa.STORE_SERVICE, "b@example.com", _blob("b@example.com"))
+    _seed_accounts("a@example.com", "b@example.com")
+    rows = aa.list_usage(runner=FakeAgy(store, response_email=lambda _: reported))
+    assert [row.active for row in rows] == [True, False]
+    for row in rows:
+        if reported is None:
+            assert row.error is None and row.usage is not None and row.usage.buckets
+        else:
+            assert row.error == aa.USAGE_MISMATCH and row.usage is None
+    assert aa._read_live() == original
+    assert not aa._restore_path().exists()
