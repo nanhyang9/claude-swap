@@ -187,9 +187,13 @@ struct GeminiUsage: Decodable, Hashable {
     let plan: String?
     let projectId: String?
     let buckets: [GeminiBucket]
+    /// When this reading was fetched (ISO8601). Inactive saved accounts show a
+    /// cached reading, so the card must not present it as current usage.
+    let fetchedAt: String?
 
     var isLegacyGemini: Bool { provider == "gemini" }
     var displayTitle: String { isLegacyGemini ? "Gemini" : "Antigravity" }
+    var fetchedDate: Date? { fetchedAt.flatMap(ISODate.parse) }
 
     /// Buckets grouped by Antigravity model group (empty for ungrouped legacy output).
     var bucketGroups: [GeminiBucketGroup] {

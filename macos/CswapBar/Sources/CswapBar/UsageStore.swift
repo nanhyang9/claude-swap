@@ -46,11 +46,14 @@ final class UsageStore: ObservableObject {
     /// Accounts Orca offers for new agents, and the one it currently selects.
     @Published private var orcaSnapshot: OrcaAccounts.Snapshot?
 
+    /// The live account owns the menu bar by default: an inactive saved
+    /// account's cached reading must not look like current usage.
     var gemini: GeminiUsage? {
-        if let selected = antigravityAccounts.first(where: { isOrcaSelected(email: $0.email) }) {
-            return selected.usage
-        }
-        return (antigravityAccounts.first { $0.active } ?? antigravityAccounts.first)?.usage
+        Self.preferredGeminiUsage(in: antigravityAccounts)
+    }
+
+    static func preferredGeminiUsage(in accounts: [AntigravityAccount]) -> GeminiUsage? {
+        accounts.first(where: { $0.active })?.usage
     }
 
     func orcaAccount(forEmail email: String?) -> OrcaAccounts.Account? {
@@ -61,7 +64,12 @@ final class UsageStore: ObservableObject {
 
     func isOrcaSelected(email: String?) -> Bool {
         guard let account = orcaAccount(forEmail: email) else { return false }
-        return account.id == orcaSnapshot?.selectedAccountId
+        return orcaSnapshot?.isSelected(id: account.id) ?? false
+    }
+
+    /// Orca chat's Antigravity sign-in, when Orca reported it.
+    var orcaChatAuth: OrcaAccounts.Snapshot.ChatAuth? {
+        orcaSnapshot?.chatAuth
     }
 
     /// Antigravity model groups folded in every account card, by group name.
@@ -846,9 +854,11 @@ final class UsageStore: ObservableObject {
         guard busyMessage == nil, showGemini else { return }
         orcaQueryGeneration += 1
         orcaQueryInFlight = false
-        perform("Switching the Orca account…",
-                success: "New Orca agents will use the selected account.",
+        perform("Switching Orca and the shared agy login…",
+                success: "Orca selection and agy login verified. Existing chats may keep their previous login.",
                 completion: { [weak self] succeeded in
+                    // On failure both views must show what actually happened:
+                    // the cswap refresh below, and a fresh Orca list here.
                     if !succeeded { self?.refreshOrcaAccounts() }
                 },
                 refresh: [.antigravity],

@@ -236,6 +236,7 @@ struct ContentView: View {
             )
         case .antigravity(let account):
             let orcaAccount = store.orcaAccount(forEmail: account.email)
+            let orcaSelected = store.isOrcaSelected(email: account.email)
             GeminiCard(
                 usage: account.usage,
                 error: account.error,
@@ -245,10 +246,12 @@ struct ContentView: View {
                 canRemove: account.saved && account.email != nil,
                 actionsDisabled: store.busyMessage != nil,
                 lastSuccess: nil,
-                orcaSelected: store.isOrcaSelected(email: account.email),
-                canSwitchToOrca: orcaAccount != nil
-                    && !store.isOrcaSelected(email: account.email),
-                onSwitchOrca: {
+                orcaSelected: orcaSelected,
+                showsOrcaMismatch: orcaSelected && !account.active,
+                chatAuth: orcaSelected ? store.orcaChatAuth : nil,
+                canSyncOrca: orcaAccount != nil
+                    && (account.saved || account.active),
+                onSyncOrca: {
                     if let email = account.email, let orcaAccount {
                         store.switchOrcaAccount(to: email, expectedID: orcaAccount.id)
                     }
@@ -268,8 +271,10 @@ struct ContentView: View {
                 actionsDisabled: true,
                 lastSuccess: store.geminiLastSuccess,
                 orcaSelected: false,
-                canSwitchToOrca: false,
-                onSwitchOrca: {},
+                showsOrcaMismatch: false,
+                chatAuth: store.orcaChatAuth,
+                canSyncOrca: false,
+                onSyncOrca: {},
                 onRemove: {}
             )
         }
@@ -670,8 +675,10 @@ struct GeminiCard: View {
     let actionsDisabled: Bool
     let lastSuccess: Date?
     let orcaSelected: Bool
-    let canSwitchToOrca: Bool
-    let onSwitchOrca: () -> Void
+    let showsOrcaMismatch: Bool
+    let chatAuth: OrcaAccounts.Snapshot.ChatAuth?
+    let canSyncOrca: Bool
+    let onSyncOrca: () -> Void
     let onRemove: () -> Void
 
     @EnvironmentObject private var store: UsageStore
@@ -699,12 +706,14 @@ struct GeminiCard: View {
                     Pill(text: "ORCA", color: Theme.success)
                 }
                 Spacer()
-                if canSwitchToOrca {
-                    Button("Switch") { onSwitchOrca() }
+                if canSyncOrca {
+                    Button(orcaSelected ? "Sync" : "Switch") { onSyncOrca() }
                         .buttonStyle(.borderless)
                         .controlSize(.small)
                         .font(.system(size: 10))
-                        .help("Use this account for new Orca agents")
+                        .help(orcaSelected
+                              ? "Re-apply Orca's selection and the shared agy login"
+                              : "Also switches the shared agy login; existing chats may keep their account until restarted")
                         .disabled(actionsDisabled)
                 }
                 if canRemove {
@@ -725,6 +734,15 @@ struct GeminiCard: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
+            }
+            if showsOrcaMismatch {
+                note("Orca selected this account, but agy did not report it as active. Sync changes the shared login.")
+            }
+            if canSyncOrca && !orcaSelected {
+                note("Switch changes the shared agy login. Existing chats may retain their previous login.")
+            }
+            if let chatAuth, let text = chatAuthNote(chatAuth) {
+                note(text)
             }
             if let usage {
                 if usage.buckets.isEmpty {
@@ -757,6 +775,16 @@ struct GeminiCard: View {
                         )
                     }
                 }
+                if !isActive {
+                    if let fetched = usage.fetchedDate {
+                        (Text("Cached usage, last checked ")
+                            + Text(fetched, style: .relative) + Text(" ago"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        note("Cached usage from the last active check.")
+                    }
+                }
             }
             if let error {
                 VStack(alignment: .leading, spacing: 2) {
@@ -781,6 +809,24 @@ struct GeminiCard: View {
             }
         }
         .card(highlighted: showsActive && isActive)
+    }
+
+    private func note(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func chatAuthNote(_ state: OrcaAccounts.Snapshot.ChatAuth) -> String? {
+        switch state {
+        case .agySignedOut:
+            return "Orca reports chat as signed out. The agy login is checked separately."
+        case .unconfirmed:
+            return "Orca has not confirmed the selected account for chat."
+        case .usesAgy, .unknown:
+            return nil
+        }
     }
 
     private func groupHeader(_ group: GeminiBucketGroup) -> some View {

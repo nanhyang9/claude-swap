@@ -1,26 +1,9 @@
-// 가짜 Orca runner와 임시 폴더로 계정 전환의 대상 확인, 잠금, 오류 마스킹을 검증하는 시험
+// 가짜 Orca runner와 sync 클로저로 선택 검증, 동기화 요청, 상태 표시 모델을 검증하는 시험
 
-import Darwin
 import XCTest
 @testable import CswapBar
 
 final class OrcaAccountsTests: XCTestCase {
-
-    private var tempDirectory: URL!
-
-    override func setUpWithError() throws {
-        tempDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("orca-accounts-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: tempDirectory, withIntermediateDirectories: true
-        )
-    }
-
-    override func tearDownWithError() throws {
-        if let tempDirectory {
-            try? FileManager.default.removeItem(at: tempDirectory)
-        }
-    }
 
     // MARK: - Fixtures
 
@@ -39,11 +22,21 @@ final class OrcaAccountsTests: XCTestCase {
         private struct MissingOutput: Error {}
     }
 
-    private func orca(_ runner: FakeRunner) -> OrcaAccounts {
+    private final class FakeSync {
+        private(set) var calls: [(id: String, email: String)] = []
+        var error: Error?
+
+        func sync(_ accountID: String, _ email: String) throws {
+            calls.append((id: accountID, email: email))
+            if let error { throw error }
+        }
+    }
+
+    private func orca(_ runner: FakeRunner, sync: FakeSync = FakeSync()) -> OrcaAccounts {
         OrcaAccounts(
             executablePath: "/nonexistent/Orca.app/Contents/Resources/bin/orca",
-            backupDirectory: tempDirectory,
-            runner: runner.run
+            runner: runner.run,
+            sync: sync.sync
         )
     }
 
@@ -54,7 +47,11 @@ final class OrcaAccountsTests: XCTestCase {
     }
 
     private func listJSON(
-        selected: String?, accounts: [(id: String, email: String?)]
+        selected: String?,
+        active: String? = nil,
+        chatUsesAgy: Bool? = nil,
+        chatAgySignedOut: Bool? = nil,
+        accounts: [(id: String, email: String?)]
     ) -> String {
         let rows = accounts.map { account -> String in
             let email = account.email.map { "\"\($0)\"" } ?? "null"
@@ -62,10 +59,18 @@ final class OrcaAccountsTests: XCTestCase {
             {"id":"\(account.id)","email":\(email),"name":"ignored"}
             """
         }.joined(separator: ",")
-        let selectedJSON = selected.map { "\"\($0)\"" } ?? "null"
+        var fields = [
+            "\"selectedAccountId\":\(selected.map { "\"\($0)\"" } ?? "null")",
+            "\"accounts\":[\(rows)]",
+        ]
+        if let active { fields.append("\"activeAccountId\":\"\(active)\"") }
+        if let chatUsesAgy { fields.append("\"chatUsesAgy\":\(chatUsesAgy)") }
+        if let chatAgySignedOut {
+            fields.append("\"chatAgySignedOut\":\(chatAgySignedOut)")
+        }
         return """
-        {"ok":true,"result":{"antigravity":{"selectedAccountId":\(selectedJSON),\
-        "accounts":[\(rows)],"extra":"ignored"},"chatgpt":{"selectedAccountId":"other"}}}
+        {"ok":true,"result":{"antigravity":{\(fields.joined(separator: ","))},\
+        "chatgpt":{"selectedAccountId":"other"}}}
         """
     }
 
@@ -86,8 +91,9 @@ final class OrcaAccountsTests: XCTestCase {
 
     // MARK: - Selection
 
-    func testSelectUsesFreshListIDAndConfirmsNewSelection() throws {
+    func testSelectRunsSyncBeforeConfirmingFreshList() throws {
         let runner = FakeRunner()
+        let sync = FakeSync()
         runner.outputs = [
             output(listJSON(
                 selected: "id-old",
@@ -96,7 +102,6 @@ final class OrcaAccountsTests: XCTestCase {
                     (id: "id-new", email: "Target@Example.com"),
                 ]
             )),
-            output(#"{"ok":true,"result":{}}"#),
             output(listJSON(
                 selected: "id-new",
                 accounts: [
@@ -106,37 +111,26 @@ final class OrcaAccountsTests: XCTestCase {
             )),
         ]
 
-        let snapshot = try orca(runner)
+        let snapshot = try orca(runner, sync: sync)
             .select(expectedID: "id-new", email: "target@EXAMPLE.com")
 
         XCTAssertEqual(snapshot.selectedAccountId, "id-new")
+        XCTAssertEqual(sync.calls.map(\.id), ["id-new"])
+        XCTAssertEqual(sync.calls.map(\.email), ["target@EXAMPLE.com"])
         XCTAssertEqual(runner.calls, [
             ["account", "list", "--json"],
-            ["account", "select", "--agent", "antigravity", "--account", "id-new", "--json"],
             ["account", "list", "--json"],
-        ])
-
-        // The switch lock is released for the next change.
-        let lockURL = tempDirectory.appendingPathComponent(".lock")
-        let descriptor = open(lockURL.path, O_RDWR)
-        XCTAssertGreaterThanOrEqual(descriptor, 0)
-        if descriptor >= 0 {
-            defer {
-                _ = flock(descriptor, LOCK_UN)
-                _ = close(descriptor)
-            }
-            XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
-        }
+        ], "Swift must ask cswap to sync instead of running orca account select")
     }
 
     func testSelectRejectsUnconfirmedSelection() throws {
         let runner = FakeRunner()
+        let sync = FakeSync()
         runner.outputs = [
             output(listJSON(
                 selected: "id-old",
                 accounts: [(id: "id-new", email: "target@example.com")]
             )),
-            output(#"{"ok":true,"result":{}}"#),
             output(listJSON(
                 selected: "id-old",
                 accounts: [(id: "id-new", email: "target@example.com")]
@@ -144,14 +138,16 @@ final class OrcaAccountsTests: XCTestCase {
         ]
 
         assertFailure(.confirmationMismatch) {
-            _ = try orca(runner)
+            _ = try orca(runner, sync: sync)
                 .select(expectedID: "id-new", email: "target@example.com")
         }
-        XCTAssertEqual(runner.calls.count, 3)
+        XCTAssertEqual(sync.calls.count, 1)
+        XCTAssertEqual(runner.calls.count, 2)
     }
 
-    func testSelectRejectsDuplicateEmailBeforeRunningSelect() throws {
+    func testSelectRejectsDuplicateEmailBeforeRunningSync() throws {
         let runner = FakeRunner()
+        let sync = FakeSync()
         runner.outputs = [
             output(listJSON(
                 selected: "id-1",
@@ -163,14 +159,16 @@ final class OrcaAccountsTests: XCTestCase {
         ]
 
         assertFailure(.ambiguousAccount) {
-            _ = try orca(runner)
+            _ = try orca(runner, sync: sync)
                 .select(expectedID: "id-new", email: "same@example.com")
         }
-        XCTAssertEqual(runner.calls.count, 1, "no select command may run")
+        XCTAssertTrue(sync.calls.isEmpty)
+        XCTAssertEqual(runner.calls.count, 1, "no sync may run")
     }
 
-    func testSelectRejectsUnknownEmailBeforeRunningSelect() throws {
+    func testSelectRejectsUnknownEmailBeforeRunningSync() throws {
         let runner = FakeRunner()
+        let sync = FakeSync()
         runner.outputs = [
             output(listJSON(
                 selected: "id-1",
@@ -179,97 +177,242 @@ final class OrcaAccountsTests: XCTestCase {
         ]
 
         assertFailure(.accountNotFound) {
-            _ = try orca(runner)
+            _ = try orca(runner, sync: sync)
                 .select(expectedID: "id-new", email: "target@example.com")
         }
-        XCTAssertEqual(runner.calls.count, 1, "no select command may run")
+        XCTAssertTrue(sync.calls.isEmpty)
+        XCTAssertEqual(runner.calls.count, 1, "no sync may run")
+    }
+
+    func testDuplicateIDsAreRejectedBeforeRunningSync() throws {
+        let runner = FakeRunner()
+        let sync = FakeSync()
+        runner.outputs = [
+            output(listJSON(
+                selected: "same",
+                accounts: [
+                    (id: "same", email: "a@example.com"),
+                    (id: "same", email: "b@example.com"),
+                ]
+            )),
+        ]
+
+        assertFailure(.invalidResponse) {
+            _ = try orca(runner, sync: sync)
+                .select(expectedID: "same", email: "a@example.com")
+        }
+        XCTAssertTrue(sync.calls.isEmpty)
     }
 
     func testReplacedAccountCannotTakeOverExistingButton() {
         let runner = FakeRunner()
-        runner.outputs = [output(listJSON(selected: nil, accounts: [("replacement", "a@example.com")]))]
+        let sync = FakeSync()
+        runner.outputs = [
+            output(listJSON(selected: nil, accounts: [("replacement", "a@example.com")]))
+        ]
         assertFailure(.accountNotFound) {
-            try orca(runner).select(expectedID: "original", email: "a@example.com")
+            try orca(runner, sync: sync)
+                .select(expectedID: "original", email: "a@example.com")
         }
+        XCTAssertTrue(sync.calls.isEmpty)
         XCTAssertEqual(runner.calls.count, 1)
     }
 
     func testConfirmationRequiresMatchingIdentity() {
         let runner = FakeRunner()
+        let sync = FakeSync()
         runner.outputs = [
             output(listJSON(selected: nil, accounts: [("id-new", "a@example.com")])),
-            output(#"{"ok":true}"#),
-            output(listJSON(selected: "id-new", accounts: [("id-new", "b@example.com")]))
+            output(listJSON(selected: "id-new", accounts: [("id-new", "b@example.com")])),
         ]
         assertFailure(.confirmationMismatch) {
-            try orca(runner).select(expectedID: "id-new", email: "a@example.com")
+            try orca(runner, sync: sync)
+                .select(expectedID: "id-new", email: "a@example.com")
         }
+        XCTAssertEqual(sync.calls.count, 1)
     }
 
-    func testAlreadySelectedDoesNotRunSelectAgain() throws {
+    func testAlreadySelectedStillRunsSync() throws {
         let runner = FakeRunner()
-        runner.outputs = [output(listJSON(selected: "id-new", accounts: [("id-new", "a@example.com")]))]
-        let result = try orca(runner).select(expectedID: "id-new", email: "a@example.com")
+        let sync = FakeSync()
+        runner.outputs = [
+            output(listJSON(selected: "id-new", accounts: [("id-new", "a@example.com")])),
+            output(listJSON(selected: "id-new", accounts: [("id-new", "a@example.com")])),
+        ]
+        let result = try orca(runner, sync: sync)
+            .select(expectedID: "id-new", email: "a@example.com")
         XCTAssertEqual(result.selectedAccountId, "id-new")
-        XCTAssertEqual(runner.calls.count, 1)
-    }
-
-    // MARK: - Lock and restore marker
-
-    func testSelectFailsWhileAnotherLockHolderRuns() throws {
-        let runner = FakeRunner()
-        let lockURL = tempDirectory.appendingPathComponent(".lock")
-        let descriptor = open(lockURL.path, O_CREAT | O_RDWR, 0o600)
-        XCTAssertGreaterThanOrEqual(descriptor, 0)
-        guard descriptor >= 0 else { return }
-        defer {
-            _ = flock(descriptor, LOCK_UN)
-            _ = close(descriptor)
-        }
-        XCTAssertEqual(flock(descriptor, LOCK_EX | LOCK_NB), 0)
-
-        assertFailure(.lockUnavailable) {
-            _ = try orca(runner)
-                .select(expectedID: "id-new", email: "target@example.com")
-        }
-        XCTAssertTrue(runner.calls.isEmpty)
-    }
-
-    func testSelectRejectsPendingRestoreMarker() throws {
-        let runner = FakeRunner()
-        try Data("{}".utf8).write(
-            to: tempDirectory.appendingPathComponent("restore-pending.json")
-        )
-
-        assertFailure(.restorePending) {
-            _ = try orca(runner)
-                .select(expectedID: "id-new", email: "target@example.com")
-        }
-        XCTAssertTrue(runner.calls.isEmpty)
+        XCTAssertEqual(sync.calls.count, 1)
+        XCTAssertEqual(runner.calls.count, 2)
     }
 
     // MARK: - Error masking
 
-    func testFailedSelectDoesNotLeakEmailIDOrOutput() throws {
+    func testSyncFailureKeepsSafeCLIMessageAndSkipsConfirmation() throws {
         let runner = FakeRunner()
-        let secret = "target@example.com id-new token=SEKRET"
+        let sync = FakeSync()
+        let message = "The saved Antigravity login belongs to a different account."
+        sync.error = CswapCLI.Failure.command(message)
         runner.outputs = [
             output(listJSON(
                 selected: "id-old",
                 accounts: [(id: "id-new", email: "target@example.com")]
             )),
-            CswapCLI.Output(status: 1, stdout: Data(secret.utf8), stderr: secret),
         ]
 
         XCTAssertThrowsError(
-            try orca(runner).select(expectedID: "id-new", email: "target@example.com")
+            try orca(runner, sync: sync)
+                .select(expectedID: "id-new", email: "target@example.com")
+        ) { error in
+            XCTAssertEqual(error.localizedDescription, message)
+        }
+        XCTAssertEqual(runner.calls.count, 1, "no confirmation list after a sync failure")
+    }
+
+    func testUnknownSyncErrorUsesFixedSafeMessage() throws {
+        struct SecretError: LocalizedError {
+            var errorDescription: String? {
+                "target@example.com id-new token=SEKRET"
+            }
+        }
+
+        let runner = FakeRunner()
+        let sync = FakeSync()
+        sync.error = SecretError()
+        runner.outputs = [
+            output(listJSON(
+                selected: "id-old",
+                accounts: [(id: "id-new", email: "target@example.com")]
+            )),
+        ]
+
+        XCTAssertThrowsError(
+            try orca(runner, sync: sync)
+                .select(expectedID: "id-new", email: "target@example.com")
         ) { error in
             let message = error.localizedDescription
-            XCTAssertEqual(message, OrcaAccounts.Failure.commandFailed.errorDescription)
+            XCTAssertEqual(message, OrcaAccounts.Failure.syncFailed.errorDescription)
             XCTAssertFalse(message.contains("target@example.com"))
             XCTAssertFalse(message.contains("id-new"))
             XCTAssertFalse(message.contains("SEKRET"))
         }
-        XCTAssertEqual(runner.calls.count, 2, "no confirmation list after a failure")
+        XCTAssertEqual(runner.calls.count, 1)
+    }
+
+    // MARK: - Orca state
+
+    func testSnapshotDecodesSelectedActiveAndChatFlags() throws {
+        let runner = FakeRunner()
+        runner.outputs = [
+            output(listJSON(
+                selected: "id-a",
+                active: "id-b",
+                chatUsesAgy: false,
+                chatAgySignedOut: true,
+                accounts: [
+                    (id: "id-a", email: "a@example.com"),
+                    (id: "id-b", email: "b@example.com"),
+                ]
+            )),
+        ]
+
+        let snapshot = try orca(runner).list()
+
+        XCTAssertEqual(snapshot.activeAccountId, "id-b")
+        XCTAssertEqual(snapshot.chatAuth, .agySignedOut)
+        XCTAssertTrue(snapshot.isSelected(id: "id-a"))
+        XCTAssertFalse(snapshot.isSelected(id: "id-b"))
+        XCTAssertEqual(snapshot.isActive(id: "id-b"), true)
+        XCTAssertEqual(snapshot.isActive(id: "id-a"), false)
+        XCTAssertTrue(snapshot.selectionDiffersFromActive(id: "id-a"))
+        XCTAssertFalse(snapshot.selectionDiffersFromActive(id: "id-b"))
+    }
+
+    func testSnapshotKeepsOlderOrcaWithoutStateFlags() throws {
+        let runner = FakeRunner()
+        runner.outputs = [
+            output(listJSON(selected: "id-a", accounts: [("id-a", "a@example.com")])),
+        ]
+
+        let snapshot = try orca(runner).list()
+
+        XCTAssertNil(snapshot.activeAccountId)
+        XCTAssertNil(snapshot.isActive(id: "id-a"))
+        XCTAssertEqual(snapshot.chatAuth, .unknown)
+        XCTAssertFalse(snapshot.selectionDiffersFromActive(id: "id-a"))
+    }
+
+    func testSnapshotChatAuthDistinguishesUnconfirmed() throws {
+        let runner = FakeRunner()
+        runner.outputs = [
+            output(listJSON(
+                selected: "id-a",
+                chatUsesAgy: false,
+                chatAgySignedOut: false,
+                accounts: [("id-a", "a@example.com")]
+            )),
+            output(listJSON(
+                selected: "id-a",
+                chatUsesAgy: true,
+                accounts: [("id-a", "a@example.com")]
+            )),
+        ]
+
+        XCTAssertEqual(try orca(runner).list().chatAuth, .unconfirmed)
+        XCTAssertEqual(try orca(runner).list().chatAuth, .usesAgy)
+    }
+
+    // MARK: - Cache and menu bar
+
+    func testGeminiUsageDecodesFetchedAtForInactiveCache() throws {
+        let json = """
+        {"accounts":[{"email":"cached@example.com","active":false,"saved":true,\
+        "usage":{"buckets":[{"modelId":"m","label":"Gemini","usedPercent":12.5}],\
+        "fetchedAt":"2026-12-13T10:00:00Z"},"error":null}]}
+        """
+        let list = try JSONDecoder().decode(
+            AntigravityAccountList.self, from: Data(json.utf8)
+        )
+
+        XCTAssertEqual(list.accounts.first?.usage?.fetchedAt, "2026-12-13T10:00:00Z")
+        XCTAssertNotNil(list.accounts.first?.usage?.fetchedDate)
+        XCTAssertFalse(list.accounts.first?.active ?? true)
+    }
+
+    func testMenuBarGeminiPrefersActiveOverInactiveSelectedCache() {
+        let active = AntigravityAccount(
+            email: "active@example.com", active: true, saved: true,
+            usage: usage("active@example.com"), error: nil
+        )
+        let cached = AntigravityAccount(
+            email: "selected@example.com", active: false, saved: true,
+            usage: usage("selected@example.com"), error: nil
+        )
+
+        let preferred = UsageStore.preferredGeminiUsage(in: [cached, active])
+
+        XCTAssertEqual(preferred?.email, "active@example.com")
+    }
+
+    func testMenuBarHidesInactiveCacheWhenNothingIsActive() {
+        let cached = AntigravityAccount(
+            email: "selected@example.com", active: false, saved: true,
+            usage: usage("selected@example.com"), error: nil
+        )
+
+        let preferred = UsageStore.preferredGeminiUsage(in: [cached])
+
+        XCTAssertNil(preferred)
+    }
+
+    private func usage(_ email: String) -> GeminiUsage {
+        GeminiUsage(
+            provider: "antigravity",
+            email: email,
+            plan: nil,
+            projectId: nil,
+            buckets: [],
+            fetchedAt: "2026-12-13T10:00:00Z"
+        )
     }
 }

@@ -111,7 +111,7 @@ and API keys can still be added from the command line with
 ## Background refresh
 
 The app normally checks Claude every 3 minutes, ChatGPT every 5 minutes
-and all enabled Antigravity accounts together every 10 minutes. Claude can
+and the active Antigravity login every 10 minutes. Claude can
 request 1-minute checks during urgent periods. Rate limits take priority.
 Older external CLIs without schedule data retain 1-minute Claude checks.
 Services due together share a single `cswap snapshot --json --providers
@@ -132,25 +132,26 @@ Use `cswap antigravity add` to save the current login or
 Removing an account removes only the saved copy. Collapsing a model group
 applies across cards and persists across launches.
 
-Reading saved accounts temporarily changes the login used by `agy`.
-Avoid running `agy` separately during refresh. If restoration fails, leave
-the Keychain backup and recovery marker intact for the next recovery attempt.
+A refresh queries only the active login. Saved inactive accounts show the
+last successful reading for up to six hours, with its original timestamp.
+Switch to an account to refresh its quota. Removing it clears its cached
+reading. A pending recovery blocks background reads and switching.
 
-### Switch the account for new Orca agents
+### Sync Antigravity with Orca
 
-Open the panel and click **Switch** on the Antigravity account you want
-to use in Orca. Launch a new Orca agent after confirmation. Existing agents
-keep running and may continue to use their previous account.
+Use **Sync** to change both the shared terminal `agy` login and Orca's
+selection for new agents. Save your current login first with
+`cswap antigravity add`. Switching requires unified logins, Orca in
+`/Applications` and a unique matching email in each list. Wait until
+other sign-ins finish. Existing chats can retain their previous login.
+Start a new agent if a running chat has not picked up the change.
 
-**ORCA** marks the account selected for new agents. **AGY** marks the
-current CLI login when several cards are present. These can differ. The menu
-bar follows the matched Orca selection, falling back to the active CLI
-account when no selection matches.
-
-The panel checks Orca on open and manual refresh. Switching requires the
-Orca app in `/Applications` and a unique matching email in both lists.
-If the button is missing, check the account in Orca and refresh the panel.
-Wait for any sign-in or recovery to finish before switching.
+**ORCA** marks Orca's selection. **AGY** reflects the last observed CLI
+login. The menu bar follows the active login. Refresh after signing in
+outside the app. If the two disagree, use **Sync** even when the target
+is already selected in Orca. Check both indicators after any failure.
+The selection and CLI status cannot prove which account an existing
+chat uses for a particular request.
 
 ## Relation to `cswap menubar`
 

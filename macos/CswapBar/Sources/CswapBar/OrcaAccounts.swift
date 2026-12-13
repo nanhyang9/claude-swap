@@ -1,15 +1,8 @@
-// Orca CLI로 새 에이전트용 Antigravity 계정을 조회하고 전환하는 경계
+// Orca CLI로 Antigravity 계정 목록과 선택/활성 상태를 읽고 동기화를 요청하는 경계
 
-import Darwin
 import Foundation
 
-/// The installed Orca account list, limited to what this app switches.
-///
-/// Orca's `selectedAccountId` chooses the account new agents use. It is not
-/// the same thing as the login `agy` currently shows, so the app never
-/// touches Orca credentials or the Keychain: every operation is an `orca`
-/// subprocess, and the switch holds Claude Swap's Antigravity lock for the
-/// same restore marker the Python side respects.
+/// Orca selection and reported chat state are independent of the agy login.
 struct OrcaAccounts {
     struct Account: Decodable, Equatable {
         let id: String
@@ -24,9 +17,48 @@ struct OrcaAccounts {
         }
     }
 
+    /// `result.antigravity` from `orca account list --json`.
+    ///
     struct Snapshot: Decodable, Equatable {
         let selectedAccountId: String?
+        let activeAccountId: String?
+        let chatUsesAgy: Bool?
+        let chatAgySignedOut: Bool?
         let accounts: [Account]
+
+        enum ChatAuth: Equatable {
+            case usesAgy
+            case agySignedOut
+            case unconfirmed
+            case unknown
+        }
+
+        /// What Orca reports about chat's Antigravity sign-in. A missing field
+        /// is "unknown" (older Orca); an explicit false is unconfirmed.
+        var chatAuth: ChatAuth {
+            if chatAgySignedOut == true { return .agySignedOut }
+            if selectionDiffersFromActive(id: selectedAccountId) { return .unconfirmed }
+            if chatUsesAgy == true { return .usesAgy }
+            if chatUsesAgy != nil || chatAgySignedOut != nil { return .unconfirmed }
+            return .unknown
+        }
+
+        func isSelected(id: String?) -> Bool {
+            guard let id, let selectedAccountId else { return false }
+            return id == selectedAccountId
+        }
+
+        /// Nil when Orca did not report the active account.
+        func isActive(id: String?) -> Bool? {
+            guard let activeAccountId else { return nil }
+            return id != nil && id == activeAccountId
+        }
+
+        /// Compare two Orca fields only. Neither proves the CLI login.
+        func selectionDiffersFromActive(id: String?) -> Bool {
+            guard let id, let selectedAccountId, let activeAccountId else { return false }
+            return id == selectedAccountId && selectedAccountId != activeAccountId
+        }
     }
 
     enum Failure: LocalizedError, Equatable {
@@ -35,8 +67,7 @@ struct OrcaAccounts {
         case accountNotFound
         case ambiguousAccount
         case confirmationMismatch
-        case lockUnavailable
-        case restorePending
+        case syncFailed
 
         var errorDescription: String? {
             switch self {
@@ -50,38 +81,34 @@ struct OrcaAccounts {
                 return "More than one Orca account uses this email. Switch it in Orca instead."
             case .confirmationMismatch:
                 return "Orca did not confirm the account switch. Try again."
-            case .lockUnavailable:
-                return "Another Antigravity account change is in progress. Try again."
-            case .restorePending:
-                return "Claude Swap is restoring an Antigravity login. Try again after it finishes."
+            case .syncFailed:
+                return "The Antigravity account sync did not finish. Try again."
             }
         }
     }
 
     typealias Runner = (_ executable: String, _ arguments: [String], _ timeout: TimeInterval)
         throws -> CswapCLI.Output
+    typealias Sync = (_ accountID: String, _ email: String) throws -> Void
 
     static let defaultExecutablePath = "/Applications/Orca.app/Contents/Resources/bin/orca"
 
-    static var defaultBackupDirectory: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".claude-swap-backup/antigravity", isDirectory: true)
-    }
-
     let executablePath: String
-    let backupDirectory: URL
     private let runner: Runner
+    private let sync: Sync
 
     init(
         executablePath: String = OrcaAccounts.defaultExecutablePath,
-        backupDirectory: URL = OrcaAccounts.defaultBackupDirectory,
         runner: @escaping Runner = { executable, arguments, timeout in
             try CswapCLI.run(executable: executable, arguments: arguments, timeout: timeout)
+        },
+        sync: @escaping Sync = { accountID, email in
+            try CswapCLI.syncAntigravityAccount(accountID: accountID, email: email)
         }
     ) {
         self.executablePath = executablePath
-        self.backupDirectory = backupDirectory
         self.runner = runner
+        self.sync = sync
     }
 
     var isInstalled: Bool {
@@ -104,18 +131,15 @@ struct OrcaAccounts {
         }
     }
 
-    /// Selects `email` for Orca's new agents only when the just-read list has
-    /// exactly one matching email, then requires a fresh list to confirm the
-    /// selected ID actually changed.
+    /// Asks `cswap antigravity sync` to select `email` for Orca and switch the
+    /// shared agy login in one locked, verified command.
+    ///
+    /// The just-read list must contain exactly one account with this email and
+    /// that account must be the expected ID. Sync runs even when Orca already
+    /// selects it: the agy login or chat authentication can still be out of
+    /// sync. A fresh list must then confirm the selected ID and unique email.
     @discardableResult
     func select(expectedID: String, email: String) throws -> Snapshot {
-        let descriptor = try acquireLock()
-        defer { close(descriptor) }
-
-        if FileManager.default.fileExists(atPath: restoreMarkerURL.path) {
-            throw Failure.restorePending
-        }
-
         let before = try list()
         let matches = before.accounts.filter { $0.matches(email: email) }
         guard !matches.isEmpty else { throw Failure.accountNotFound }
@@ -124,19 +148,15 @@ struct OrcaAccounts {
         }
 
         guard target.id == expectedID, !target.id.isEmpty else { throw Failure.accountNotFound }
-        if before.selectedAccountId == target.id { return before }
 
-        let command = [
-            "account", "select", "--agent", "antigravity",
-            "--account", target.id, "--json",
-        ]
-        let output: CswapCLI.Output
         do {
-            output = try runner(executablePath, command, Timeout.select)
+            try sync(target.id, email)
+        } catch let failure as CswapCLI.Failure {
+            // These messages are fixed text or already redacted by CswapCLI.
+            throw failure
         } catch {
-            throw Failure.commandFailed
+            throw Failure.syncFailed
         }
-        guard output.status == 0 else { throw Failure.commandFailed }
 
         let after = try list()
         guard after.selectedAccountId == target.id,
@@ -144,32 +164,6 @@ struct OrcaAccounts {
             throw Failure.confirmationMismatch
         }
         return after
-    }
-
-    // MARK: - Locking
-
-    private var restoreMarkerURL: URL {
-        backupDirectory.appendingPathComponent("restore-pending.json")
-    }
-
-    private func acquireLock() throws -> Int32 {
-        let fileManager = FileManager.default
-        do {
-            try fileManager.createDirectory(
-                at: backupDirectory, withIntermediateDirectories: true
-            )
-        } catch {
-            throw Failure.lockUnavailable
-        }
-
-        let lockURL = backupDirectory.appendingPathComponent(".lock")
-        let descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else { throw Failure.lockUnavailable }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-            close(descriptor)
-            throw Failure.lockUnavailable
-        }
-        return descriptor
     }
 
     // MARK: - Decoding
@@ -196,6 +190,5 @@ struct OrcaAccounts {
 
     private enum Timeout {
         static let list: TimeInterval = 15
-        static let select: TimeInterval = 30
     }
 }

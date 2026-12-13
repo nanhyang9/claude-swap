@@ -16,6 +16,8 @@ enum CswapCLI {
         static let claude: TimeInterval = 90
         static let chatgpt: TimeInterval = 30
         static let antigravity: TimeInterval = 120
+        /// Orca selection plus the shared agy login, verified under one lock.
+        static let antigravitySync: TimeInterval = 180
         /// Room to put the live Antigravity login back after a swap.
         static let antigravityRecovery: TimeInterval = 15
         /// Process start and JSON serialization around the provider work.
@@ -325,6 +327,17 @@ enum CswapCLI {
 
     static func removeAntigravityAccount(_ email: String) throws {
         _ = try checked(runCswap(["antigravity", "remove", email, "--json"], timeout: 60))
+    }
+
+    /// `cswap antigravity sync`: Orca's selected account and the shared agy
+    /// login move together. The Python side holds the Antigravity lock, checks
+    /// the restore marker and Keychain, verifies `agy login --status`, and
+    /// confirms the Orca selection before returning success.
+    static func syncAntigravityAccount(accountID: String, email: String) throws {
+        _ = try checked(runCswap(
+            ["antigravity", "sync", "--account", accountID, "--email", email, "--json"],
+            timeout: Timeout.antigravitySync
+        ))
     }
 
     static func switchTo(_ number: Int) throws {
