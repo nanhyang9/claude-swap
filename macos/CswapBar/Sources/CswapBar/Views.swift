@@ -229,7 +229,11 @@ struct ContentView: View {
                 onRemove: { store.removeAccount(account) }
             )
         case .chatgpt:
-            ChatGPTCard(usage: store.chatgpt, error: store.chatgptError)
+            ChatGPTCard(
+                usage: store.chatgpt,
+                error: store.chatgptError,
+                lastSuccess: store.chatgptLastSuccess
+            )
         case .antigravity(let account):
             GeminiCard(
                 usage: account.usage,
@@ -239,6 +243,7 @@ struct ContentView: View {
                 showsActive: store.antigravityAccounts.count > 1,
                 canRemove: account.saved && account.email != nil,
                 actionsDisabled: store.busyMessage != nil,
+                lastSuccess: nil,
                 onRemove: {
                     if let email = account.email { store.removeAntigravityAccount(email) }
                 }
@@ -252,6 +257,7 @@ struct ContentView: View {
                 showsActive: false,
                 canRemove: false,
                 actionsDisabled: true,
+                lastSuccess: store.geminiLastSuccess,
                 onRemove: {}
             )
         }
@@ -419,8 +425,8 @@ struct AccountCard: View {
                 .font(.system(size: 12, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true)
             Text(verbatim: account.active
-                 ? "It is the active account: Claude Code stays signed in to it, but Claude Swap stops managing it."
-                 : "Its saved sign-in is deleted from Claude Swap. Claude Code itself is not changed.")
+                 ? "Only the copy saved in Claude Swap is removed. Claude Code stays signed in to this account, but Claude Swap no longer lists it."
+                 : "Only the copy saved in Claude Swap is removed. Claude Code and the account itself are not changed.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -565,6 +571,7 @@ struct UsageBar: View {
 struct ChatGPTCard: View {
     let usage: ChatGPTUsage?
     let error: String?
+    let lastSuccess: Date?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -617,10 +624,18 @@ struct ChatGPTCard: View {
                     }
                 }
             } else if let error {
-                Text(verbatim: error)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: error)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let lastSuccess {
+                        (Text("Last successful update ")
+                            + Text(lastSuccess, style: .relative) + Text(" ago"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
             } else {
                 Text(verbatim: "Loading…")
                     .font(.system(size: 11))
@@ -641,6 +656,7 @@ struct GeminiCard: View {
     let showsActive: Bool
     let canRemove: Bool
     let actionsDisabled: Bool
+    let lastSuccess: Date?
     let onRemove: () -> Void
 
     @EnvironmentObject private var store: UsageStore
@@ -715,12 +731,21 @@ struct GeminiCard: View {
                         )
                     }
                 }
-            } else if let error {
-                Text(verbatim: error)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else {
+            }
+            if let error {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: error)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let lastSuccess {
+                        (Text("Last successful update ")
+                            + Text(lastSuccess, style: .relative) + Text(" ago"))
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } else if usage == nil {
                 Text(verbatim: "Loading…")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -769,8 +794,8 @@ struct GeminiCard: View {
                 .font(.system(size: 12, weight: .semibold))
                 .fixedSize(horizontal: false, vertical: true)
             Text(verbatim: isActive
-                 ? "Antigravity stays signed in to it, but Claude Swap stops showing it."
-                 : "Its saved sign-in is deleted from Claude Swap. Antigravity itself is not changed.")
+                 ? "Only the copy saved in Claude Swap is removed. Antigravity stays signed in to this account, so it can still appear as the current login."
+                 : "Only the copy saved in Claude Swap is removed. Antigravity and the account itself are not changed.")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

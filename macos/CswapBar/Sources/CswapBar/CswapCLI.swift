@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 
 /// Runs the `cswap` command line tool and decodes its `--json` output.
@@ -8,6 +9,18 @@ import Foundation
 /// API's rate limits.
 enum CswapCLI {
     static let pathDefaultsKey = "cswapPath"
+
+    /// Existing per-service limits. A combined snapshot adds them up instead
+    /// of reusing one service's timeout for the whole batch.
+    enum Timeout {
+        static let claude: TimeInterval = 90
+        static let chatgpt: TimeInterval = 30
+        static let antigravity: TimeInterval = 120
+        /// Room to put the live Antigravity login back after a swap.
+        static let antigravityRecovery: TimeInterval = 15
+        /// Process start and JSON serialization around the provider work.
+        static let processStartup: TimeInterval = 5
+    }
 
     enum Failure: LocalizedError {
         case notFound
@@ -92,21 +105,222 @@ enum CswapCLI {
         return nil
     }
 
-    // MARK: - Commands
+    // MARK: - Integrated snapshot
 
-    static func listAccounts() throws -> AccountList {
-        try decode(AccountList.self, from: runCswap(["list", "--json"], timeout: 90))
-    }
-
-    static func chatgptUsage() throws -> ChatGPTUsage {
-        try decode(ChatGPTUsage.self, from: runCswap(["chatgpt", "--json"], timeout: 30))
-    }
-
-    static func antigravityAccounts() throws -> AntigravityAccountList {
-        try decode(
-            AntigravityAccountList.self,
-            from: runCswap(["antigravity", "list", "--json"], timeout: 120)
+    /// Runs at most one `cswap snapshot` for the whole batch. Each provider's
+    /// result is decoded on its own, so one failure cannot discard the others.
+    /// A return value always covers every requested provider.
+    static func snapshot(_ providers: [Provider]) -> [Provider: Result<ProviderPayload, Error>] {
+        let ordered = orderedProviders(providers)
+        guard !ordered.isEmpty else { return [:] }
+        guard let invocation = locate() else {
+            return failures(ordered, error: Failure.notFound)
+        }
+        return snapshot(
+            ordered,
+            invocation: invocation,
+            cache: .shared,
+            runner: { invocation, arguments, timeout in
+                try run(
+                    executable: invocation.executable,
+                    arguments: invocation.leadingArguments + arguments,
+                    timeout: timeout,
+                    bundledPython: invocation.isBundled
+                )
+            }
         )
+    }
+
+    /// Test seam: the invocation, support cache and process runner are all
+    /// explicit, so tests never locate or run a real cswap.
+    static func snapshot(
+        _ providers: [Provider],
+        invocation: Invocation,
+        cache: SnapshotCapabilityCache,
+        runner: (Invocation, [String], TimeInterval) throws -> Output
+    ) -> [Provider: Result<ProviderPayload, Error>] {
+        let ordered = orderedProviders(providers)
+        guard !ordered.isEmpty else { return [:] }
+
+        let key = cache.key(for: invocation)
+        if !invocation.isBundled, cache.isUnsupported(key) {
+            return loadIndividually(ordered, invocation: invocation, cache: cache, runner: runner)
+        }
+
+        let arguments = [
+            "snapshot", "--json", "--providers",
+            ordered.map(\.rawValue).joined(separator: ","),
+        ]
+        do {
+            let output = try runner(invocation, arguments, snapshotTimeout(for: ordered))
+            if !invocation.isBundled, isExplicitlyUnsupported(output, command: "snapshot") {
+                cache.markUnsupported(key)
+                return loadIndividually(ordered, invocation: invocation, cache: cache, runner: runner)
+            }
+            guard output.status == 0 else {
+                return failures(ordered, error: commandFailure(output))
+            }
+            return SnapshotDecoder.decode(output.stdout, requested: ordered)
+        } catch {
+            // Ordinary errors and timeouts do not re-run the whole batch.
+            return failures(ordered, error: error)
+        }
+    }
+
+    /// Per-service limits plus Antigravity's recovery margin and a startup
+    /// allowance, never one 90-second limit for the combined call.
+    static func snapshotTimeout(for providers: [Provider]) -> TimeInterval {
+        var total: TimeInterval = Timeout.processStartup
+        for provider in providers {
+            switch provider {
+            case .claude: total += Timeout.claude
+            case .chatgpt: total += Timeout.chatgpt
+            case .antigravity: total += Timeout.antigravity
+            }
+        }
+        if providers.contains(.antigravity) {
+            total += Timeout.antigravityRecovery
+        }
+        return total
+    }
+
+    /// Remembers that one external executable rejected `snapshot`, so normal
+    /// deadlines do not pay for the same failed probe every time. The key
+    /// includes the file's size and modification date: replacing the binary
+    /// in place rechecks even when its path is unchanged.
+    final class SnapshotCapabilityCache {
+        static let shared = SnapshotCapabilityCache()
+
+        private let lock = NSLock()
+        private var unsupported: Set<String> = []
+        private var versions: [String: String] = [:]
+
+        func recordVersion(_ version: String, for invocation: Invocation) {
+            lock.lock()
+            versions[invocation.executable] = version
+            lock.unlock()
+        }
+
+        func key(for invocation: Invocation) -> String {
+            var key = invocation.executable + "\u{0}"
+                + invocation.leadingArguments.joined(separator: "\u{0}")
+            if let attributes = try? FileManager.default.attributesOfItem(
+                atPath: invocation.executable
+            ) {
+                key += "\u{0}\(attributes[.size] ?? 0)"
+                key += "\u{0}\(String(describing: attributes[.modificationDate] ?? ""))"
+            }
+            lock.lock()
+            defer { lock.unlock() }
+            return key + "\u{0}" + (versions[invocation.executable] ?? "")
+        }
+
+        func isUnsupported(_ key: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return unsupported.contains(key)
+        }
+
+        func markUnsupported(_ key: String) {
+            lock.lock()
+            unsupported.insert(key)
+            lock.unlock()
+        }
+    }
+
+    private static func orderedProviders(_ providers: [Provider]) -> [Provider] {
+        Provider.allCases.filter { providers.contains($0) }
+    }
+
+    private static func failures(
+        _ providers: [Provider],
+        error: Error
+    ) -> [Provider: Result<ProviderPayload, Error>] {
+        Dictionary(uniqueKeysWithValues: providers.map { ($0, .failure(error)) })
+    }
+
+    /// Only an explicit "this CLI does not know the command" answer may switch
+    /// to the legacy individual commands. Raw stderr stays inside the app.
+    private static func isExplicitlyUnsupported(_ output: Output, command: String) -> Bool {
+        guard output.status != 0 else { return false }
+        let text = output.stderr.lowercased()
+        return ["unrecognized arguments:", "unknown command", "invalid choice:"].contains { prefix in
+            guard let range = text.range(of: prefix) else { return false }
+            let first = text[range.upperBound...].split(whereSeparator: { $0.isWhitespace }).first
+            return first?.trimmingCharacters(in: CharacterSet(charactersIn: "'\".:")) == command
+        }
+    }
+
+    private static func loadIndividually(
+        _ providers: [Provider],
+        invocation: Invocation,
+        cache: SnapshotCapabilityCache,
+        runner: (Invocation, [String], TimeInterval) throws -> Output
+    ) -> [Provider: Result<ProviderPayload, Error>] {
+        var results: [Provider: Result<ProviderPayload, Error>] = [:]
+        for provider in providers {
+            results[provider] = Result {
+                try load(provider, invocation: invocation, cache: cache, runner: runner)
+            }
+        }
+        return results
+    }
+
+    private static func load(
+        _ provider: Provider,
+        invocation: Invocation,
+        cache: SnapshotCapabilityCache,
+        runner: (Invocation, [String], TimeInterval) throws -> Output
+    ) throws -> ProviderPayload {
+        switch provider {
+        case .claude:
+            return .claude(try decode(
+                AccountList.self,
+                from: runner(invocation, ["list", "--json"], Timeout.claude)
+            ))
+        case .chatgpt:
+            return .chatgpt(try decode(
+                ChatGPTUsage.self,
+                from: runner(invocation, ["chatgpt", "--json"], Timeout.chatgpt)
+            ))
+        case .antigravity:
+            let key = cache.key(for: invocation) + "/antigravity"
+            if cache.isUnsupported(key) {
+                return try loadLegacyGemini(invocation: invocation, runner: runner)
+            }
+            let output = try runner(
+                invocation, ["antigravity", "list", "--json"], Timeout.antigravity
+            )
+            if isExplicitlyUnsupported(output, command: "list")
+                || isExplicitlyUnsupported(output, command: "antigravity") {
+                cache.markUnsupported(key)
+                return try loadLegacyGemini(invocation: invocation, runner: runner)
+            }
+            return .antigravity(try decode(AntigravityAccountList.self, from: output))
+        }
+    }
+
+    /// Older cswap builds only know the single-account `gemini --json` form.
+    private static func loadLegacyGemini(
+        invocation: Invocation,
+        runner: (Invocation, [String], TimeInterval) throws -> Output
+    ) throws -> ProviderPayload {
+        let output = try runner(invocation, ["gemini", "--json"], Timeout.antigravity)
+        if isExplicitlyUnsupported(output, command: "gemini") {
+            throw Failure.command(
+                "This cswap version does not support multiple Antigravity accounts — update claude-swap to manage them."
+            )
+        }
+        let usage = try decode(GeminiUsage.self, from: output)
+        return .antigravity(AntigravityAccountList(accounts: [
+            AntigravityAccount(
+                email: usage.email,
+                active: true,
+                saved: false,
+                usage: usage,
+                error: "This cswap version only shows the signed-in Antigravity account — update claude-swap to manage several."
+            )
+        ]))
     }
 
     static func removeAntigravityAccount(_ email: String) throws {
@@ -182,6 +396,10 @@ enum CswapCLI {
     /// account and restores the original one.
     static func openAntigravityLoginInTerminal() throws {
         guard let cswap = locate() else { throw Failure.notFound }
+        let cache = SnapshotCapabilityCache.shared
+        if cache.isUnsupported(cache.key(for: cswap) + "/antigravity") {
+            throw Failure.command("Update claude-swap to manage multiple Antigravity accounts.")
+        }
         let command: [String]
         if cswap.isBundled, let launcher = bundledLauncher {
             command = [launcher]
@@ -254,12 +472,18 @@ enum CswapCLI {
 
     /// `cswap --version` of whichever copy is in use, for the Settings panel.
     static func version() -> String? {
-        guard let out = try? runCswap(["--version"], timeout: 15), out.status == 0 else {
+        guard let invocation = locate(),
+              let out = try? run(executable: invocation.executable,
+                                 arguments: invocation.leadingArguments + ["--version"],
+                                 timeout: 15, bundledPython: invocation.isBundled),
+              out.status == 0 else {
             return nil
         }
         let text = String(decoding: out.stdout, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.split(separator: " ").last.map(String.init)
+        guard let version = text.split(separator: " ").last.map(String.init) else { return nil }
+        SnapshotCapabilityCache.shared.recordVersion(version, for: invocation)
+        return version
     }
 
     /// Throws the CLI's own error message on a non-zero exit.
@@ -273,26 +497,21 @@ enum CswapCLI {
         do {
             return try JSONDecoder().decode(T.self, from: output.stdout)
         } catch {
-            throw Failure.decode(error.localizedDescription)
+            throw Failure.decode(SecretText.redacted(error.localizedDescription))
         }
     }
 
     private static func commandFailure(_ output: Output) -> Failure {
         // --json errors arrive on stdout as {"schemaVersion":1,"error":{...}}.
         if let envelope = try? JSONDecoder().decode(CLIErrorEnvelope.self, from: output.stdout) {
-            return .command(envelope.error.message)
+            return .command(SecretText.redacted(envelope.error.message))
         }
-        let stderr = output.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-        if stderr.contains("no command given") || stderr.contains("invalid choice") {
+        if isExplicitlyUnsupported(output, command: "antigravity") {
             return .command("This cswap version does not support this command — update claude-swap.")
         }
-        guard var lastLine = stderr.split(separator: "\n").last.map(String.init) else {
-            return .command("cswap exited with status \(output.status).")
-        }
-        if lastLine.hasPrefix("Error: ") {
-            lastLine.removeFirst("Error: ".count)
-        }
-        return .command(lastLine)
+        // Raw stderr can carry paths, account emails and credentials, so it is
+        // never copied into the panel. The exit status is the safe signal.
+        return .command("cswap exited with status \(output.status).")
     }
 
     static func run(
@@ -331,6 +550,9 @@ enum CswapCLI {
             process.standardInput = FileHandle.nullDevice
         }
 
+        let group = DispatchGroup()
+        group.enter()
+        process.terminationHandler = { _ in group.leave() }
         do {
             try process.run()
         } catch {
@@ -343,7 +565,6 @@ enum CswapCLI {
 
         // Drain both pipes concurrently so a large output can't block the child.
         let box = OutputBox()
-        let group = DispatchGroup()
         group.enter()
         DispatchQueue.global(qos: .utility).async {
             box.setStdout(outPipe.fileHandleForReading.readDataToEndOfFile())
@@ -356,8 +577,15 @@ enum CswapCLI {
         }
 
         if group.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            _ = group.wait(timeout: .now() + 2)
+            if process.isRunning { process.terminate() }
+            if group.wait(timeout: .now() + 2) == .timedOut {
+                // A child that ignores SIGTERM still has to release its pipes
+                // and go away before the next deadline can start.
+                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                _ = group.wait(timeout: .now() + 1)
+            }
+            try? inPipe?.fileHandleForWriting.close()
+            process.waitUntilExit()
             throw Failure.timedOut
         }
         process.waitUntilExit()

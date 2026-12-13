@@ -35,9 +35,13 @@ final class UsageStore: ObservableObject {
 
     @Published private(set) var chatgpt: ChatGPTUsage?
     @Published private(set) var chatgptError: String?
+    /// Last time ChatGPT fetched successfully, kept across a later failure.
+    @Published private(set) var chatgptLastSuccess: Date?
 
     @Published private(set) var antigravityAccounts: [AntigravityAccount] = []
     @Published private(set) var geminiError: String?
+    /// Last time Antigravity fetched successfully, kept across a later failure.
+    @Published private(set) var geminiLastSuccess: Date?
 
     /// The account agy is signed in to (menu bar items follow it).
     var gemini: GeminiUsage? {
@@ -107,7 +111,9 @@ final class UsageStore: ObservableObject {
 
     @Published var cswapPath: String {
         didSet {
+            guard oldValue != cswapPath else { return }
             UserDefaults.standard.set(cswapPath, forKey: CswapCLI.pathDefaultsKey)
+            scheduler.invalidate(Set(Provider.allCases))
         }
     }
 
@@ -662,41 +668,13 @@ final class UsageStore: ObservableObject {
         scheduler.shutdown()
     }
 
-    private enum ProviderPayload {
-        case claude(AccountList)
-        case chatgpt(ChatGPTUsage)
-        case antigravity(AntigravityAccountList)
-
-        var schedule: ClaudeSchedule? {
-            if case .claude(let list) = self { return list.schedule }
-            return nil
-        }
-    }
-
     private func fetch(_ batch: PollBatch) {
         isLoading = true
         Task.detached(priority: .utility) {
-            let results: [Provider: Result<ProviderPayload, Error>] = {
-                var loaded: [Provider: Result<ProviderPayload, Error>] = [:]
-                for provider in batch.providers {
-                    loaded[provider] = Result(catching: { try Self.load(provider) })
-                }
-                return loaded
-            }()
+            let results = CswapCLI.snapshot(batch.providers)
             await MainActor.run {
                 self.finish(batch, results: results)
             }
-        }
-    }
-
-    private static func load(_ provider: Provider) throws -> ProviderPayload {
-        switch provider {
-        case .claude:
-            return .claude(try CswapCLI.listAccounts())
-        case .chatgpt:
-            return .chatgpt(try CswapCLI.chatgptUsage())
-        case .antigravity:
-            return .antigravity(try CswapCLI.antigravityAccounts())
         }
     }
 
@@ -742,18 +720,24 @@ final class UsageStore: ObservableObject {
             errorMessage = nil
             lastUpdated = date
         case (.claude, .failure(let error)):
-            // Keep the last good list on screen; just report the failure.
+            // The active account may have changed since the last successful list.
+            accounts = []
             errorMessage = error.localizedDescription
         case (.chatgpt, .success(.chatgpt(let usage))):
             chatgpt = usage
             chatgptError = nil
+            chatgptLastSuccess = date
         case (.chatgpt, .failure(let error)):
+            // Clear the data so a removed login cannot linger; keep the time
+            // of the last successful fetch to distinguish it from this error.
             chatgpt = nil
             chatgptError = error.localizedDescription
         case (.antigravity, .success(.antigravity(let list))):
             antigravityAccounts = list.accounts
             geminiError = nil
+            geminiLastSuccess = date
         case (.antigravity, .failure(let error)):
+            // A deleted account must not reappear from the previous response.
             antigravityAccounts = []
             geminiError = error.localizedDescription
         default:
@@ -785,14 +769,20 @@ final class UsageStore: ObservableObject {
 
     func removeAccount(_ account: Account) {
         perform("Removing \(account.displayName)…",
-                success: "Removed \(account.displayName).", refresh: [.claude]) {
+                success: "Removed \(account.displayName).", refresh: [.claude],
+                onSuccess: { [weak self] in
+                    self?.accounts.removeAll { $0.orderKey == account.orderKey }
+                }) {
             try CswapCLI.removeAccount(account.number)
         }
     }
 
     func removeAntigravityAccount(_ email: String) {
         perform("Removing \(email)…", success: "Removed \(email).",
-                refresh: [.antigravity]) {
+                refresh: [.antigravity],
+                onSuccess: { [weak self] in
+                    self?.antigravityAccounts.removeAll { $0.email == email }
+                }) {
             try CswapCLI.removeAntigravityAccount(email)
         }
     }
@@ -834,6 +824,7 @@ final class UsageStore: ObservableObject {
         success: String? = nil,
         completion: ((Bool) -> Void)? = nil,
         refresh providers: Set<Provider> = [.claude],
+        onSuccess: (() -> Void)? = nil,
         _ action: @escaping () throws -> Void
     ) {
         guard busyMessage == nil else { return }
@@ -851,6 +842,7 @@ final class UsageStore: ObservableObject {
                     self.busyMessage = nil
                     switch result {
                     case .success:
+                        onSuccess?()
                         self.noticeMessage = success
                         completion?(true)
                     case .failure(let error):
