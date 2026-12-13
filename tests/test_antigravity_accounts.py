@@ -420,3 +420,86 @@ def test_cli_antigravity_list_json_and_remove_error(
     envelope = json.loads(capsys.readouterr().out)
     assert "error" in envelope
     assert "No saved Antigravity account" in envelope["error"]["message"]
+
+
+def _unified(email):
+    return json.dumps({"id_token_email": email, "unified": True})
+
+
+def test_unified_login_saves_second_account_and_restores_classic(block_real_keychain):
+    store = block_real_keychain
+    old = _blob("a@example.com")
+    new = _unified("b@example.com")
+    aa._write_live(old)
+
+    def sign_in(argv):
+        store.set_password(aa.AGY_SERVICE, "antigravity-unified", new)
+        return 0
+
+    assert aa.login(interactive=sign_in, out=lambda _: None) == ("b@example.com", True)
+    assert aa._read_live() == old
+    assert store.get_password(aa.AGY_SERVICE, "antigravity-unified") is None
+    assert store.get_password(aa.STORE_SERVICE, "b@example.com") == new
+
+
+def test_unified_and_classic_coexist_and_recover(block_real_keychain):
+    store = block_real_keychain
+    old = _blob("a@example.com")
+    new = _unified("b@example.com")
+    aa._write_live(old)
+    aa.add_current()
+    store.set_password(aa.AGY_SERVICE, "antigravity-unified", new)
+    assert aa.add_current() == ("b@example.com", True)
+
+    def run(argv, **kwargs):
+        return _Proc(stdout=json.dumps(_agy_payload(aa.blob_email(aa._read_live()))))
+
+    rows = aa.list_usage(runner=run)
+    assert [r.active for r in rows] == [False, True]
+    assert all(r.usage and r.usage.email == r.email for r in rows)
+    assert aa._read_live() == new
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == old
+    aa._begin_swap(new)
+    aa._delete_live()
+    assert aa.recover_pending_swap()
+    assert aa._read_live() == new
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == old
+
+
+def test_refresh_unified_login_preserves_the_other_slot(block_real_keychain):
+    store = block_real_keychain
+    old = _blob("a@example.com")
+    aa._write_live(old)
+    store.set_password(aa.AGY_SERVICE, "antigravity-unified", _unified("b@example.com"))
+
+    def sign_in(argv):
+        store.set_password(aa.AGY_SERVICE, "antigravity-unified", _unified("b@example.com"))
+        return 0
+
+    aa.login(interactive=sign_in, out=lambda _: None)
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == old
+
+
+def test_second_unified_login_and_usage_restore_first(block_real_keychain):
+    store = block_real_keychain
+    first = _unified("a@example.com")
+    second = _unified("b@example.com")
+    store.set_password(aa.AGY_SERVICE, "antigravity-unified", first)
+
+    def sign_in(argv):
+        assert aa._read_live() is None
+        store.set_password(aa.AGY_SERVICE, "antigravity-unified", second)
+        return 0
+
+    assert aa.login(interactive=sign_in, out=lambda _: None) == ("b@example.com", True)
+    assert aa._read_live() == first
+
+    def run(argv, **kwargs):
+        return _Proc(stdout=json.dumps(_agy_payload(aa.blob_email(aa._read_live()))))
+
+    rows = aa.list_usage(runner=run)
+    assert [r.active for r in rows] == [True, False]
+    assert all(r.usage and r.usage.email == r.email for r in rows)
+    assert aa._read_live() == first
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) is None
+    assert not aa._restore_path().exists()

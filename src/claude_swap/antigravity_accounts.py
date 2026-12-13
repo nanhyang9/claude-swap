@@ -1,8 +1,8 @@
 # Antigravity(agy) 계정 여러 개의 로그인을 보관하고 사용량을 읽는 모듈
 """Save and read multiple Antigravity (``agy``) account logins.
 
-Antigravity keeps only one sign-in in the macOS Keychain (service ``gemini``,
-account ``antigravity``). This module keeps a copy of each saved account's
+Antigravity uses the ``gemini`` Keychain service. Its unified login takes
+precedence over the legacy login when both exist. This module keeps a copy of each saved account's
 login blob under its own Keychain item (service ``claude-swap-antigravity``,
 account = email address) and lists usage per account.
 
@@ -32,6 +32,8 @@ from claude_swap.locking import FileLock
 
 AGY_SERVICE = "gemini"
 AGY_ACCOUNT = "antigravity"
+UNIFIED_ACCOUNT = "antigravity-unified"
+UNIFIED_BACKUP = "__restore_unified__"
 
 STORE_SERVICE = "claude-swap-antigravity"
 RESTORE_ACCOUNT = "__restore__"
@@ -91,14 +93,9 @@ def _lock_path() -> Path:
 # ---------------------------------------------------------------- login blobs
 
 
-def blob_email(blob: str | None) -> str | None:
-    """Return the account email embedded in an ``agy`` login blob.
-
-    Accepts both the raw JSON string and the ``go-keyring-base64:`` prefixed,
-    base64-encoded form. Any parse failure returns ``None``.
-    """
+def _payload(blob: str | None) -> dict[str, Any]:
     if not blob:
-        return None
+        return {}
     text = blob
     try:
         if text.startswith(BLOB_PREFIX):
@@ -107,9 +104,15 @@ def blob_email(blob: str | None) -> str | None:
             text = base64.b64decode(encoded).decode("utf-8")
         data = json.loads(text)
     except Exception:
-        return None
+        return {}
     if not isinstance(data, dict):
-        return None
+        return {}
+    return data
+
+
+def blob_email(blob: str | None) -> str | None:
+    """Identify a raw or go-keyring-base64 login without logging credentials."""
+    data = _payload(blob)
     email = data.get("id_token_email")
     if not isinstance(email, str):
         return None
@@ -205,6 +208,11 @@ def _stored_email(saved: list[str], email: str) -> str:
 
 
 def _read_live() -> str | None:
+    unified = macos_keychain.get_password(AGY_SERVICE, UNIFIED_ACCOUNT)
+    if unified is not None:
+        if _payload(unified).get("unified") is not True or not blob_email(unified):
+            raise AntigravityAccountsError(SAVED_LOGIN_UNREADABLE)
+        return unified
     return macos_keychain.get_password(AGY_SERVICE, AGY_ACCOUNT)
 
 
@@ -213,7 +221,17 @@ def _write_live(blob: str) -> None:
 
 
 def _delete_live() -> None:
+    macos_keychain.delete_password(AGY_SERVICE, UNIFIED_ACCOUNT)
     macos_keychain.delete_password(AGY_SERVICE, AGY_ACCOUNT)
+
+
+def _install_saved(blob: str) -> None:
+    if _payload(blob).get("unified") is True:
+        macos_keychain.set_password(AGY_SERVICE, UNIFIED_ACCOUNT, blob)
+        macos_keychain.delete_password(AGY_SERVICE, AGY_ACCOUNT)
+    else:
+        _write_live(blob)
+        macos_keychain.delete_password(AGY_SERVICE, UNIFIED_ACCOUNT)
 
 
 # ---------------------------------------------------------------- lock + crash recovery
@@ -233,10 +251,10 @@ def _lock(timeout: float) -> Iterator[None]:
         lock.release()
 
 
-def _write_marker(mode: str) -> None:
+def _write_marker(mode: str, **slots: str) -> None:
     directory = state_dir()
     directory.mkdir(parents=True, exist_ok=True)
-    fsutil.atomic_write_text(_restore_path(), json.dumps({"mode": mode}) + "\n")
+    fsutil.atomic_write_text(_restore_path(), json.dumps({"mode": mode, **slots}) + "\n")
 
 
 def _same_email(left: str | None, right: str | None) -> bool:
@@ -257,79 +275,81 @@ def _usage_mismatch(usage: gemini_usage.GeminiUsage | None, expected: str) -> bo
 def _safe_usage_error(exc: BaseException) -> str:
     """Map a provider failure to fixed text without echoing stderr or tokens."""
     text = str(exc).lower()
+    if any(word in text for word in ("not signed in", "not logged in", "sign in with", "agy login")):
+        return "Sign in with agy again using this account to refresh its saved login."
     if "timed out" in text or "timeout" in text:
         return USAGE_TIMED_OUT
     return USAGE_UNREADABLE
 
 
-def recover_pending_swap() -> bool:
-    """Finish a swap a previous run was interrupted in the middle of.
+def _clear_swap() -> None:
+    _restore_path().unlink(missing_ok=True)
+    macos_keychain.delete_password(STORE_SERVICE, RESTORE_ACCOUNT)
+    macos_keychain.delete_password(STORE_SERVICE, UNIFIED_BACKUP)
 
-    Assumes the caller holds the account lock. Returns ``True`` when a marker
-    was present and handled. A restore that cannot be confirmed raises with
-    the backup item and marker left in place, so the next run retries it
-    instead of treating the account as safe.
-    """
+
+def recover_pending_swap(*, updated: str | None = None) -> bool:
+    """Restore only marked slots. Old markers cover the classic slot alone."""
     marker = _restore_path()
     if not marker.exists():
         return False
-    mode: str | None = None
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = None
-    if isinstance(data, dict):
-        raw_mode = data.get("mode")
-        if raw_mode in ("restore", "delete"):
-            mode = raw_mode
-    if mode is None:
-        # A marker we cannot interpret may still guard a live-login backup.
-        # Leave both in place and stop rather than delete the only copy.
-        raise AntigravityAccountsError(RECOVERY_FAILED)
-    try:
-        if mode == "restore":
-            blob = macos_keychain.get_password(STORE_SERVICE, RESTORE_ACCOUNT)
-            if blob is None:
-                raise AntigravityAccountsError(RECOVERY_FAILED)
-            _write_live(blob)
-        elif mode == "delete":
-            _delete_live()
-    except AntigravityAccountsError:
-        raise
-    except macos_keychain.KEYCHAIN_ERRORS:
+        if not isinstance(data, dict):
+            raise ValueError
+        slots = [(AGY_ACCOUNT, RESTORE_ACCOUNT, data.get("mode"))]
+        if "unified" in data:
+            slots.append((UNIFIED_ACCOUNT, UNIFIED_BACKUP, data["unified"]))
+        originals = {}
+        for account, backup, mode in slots:
+            if mode not in ("restore", "delete"):
+                raise ValueError
+            value = None
+            if mode == "restore":
+                value = macos_keychain.get_password(STORE_SERVICE, backup)
+                if not value:
+                    raise ValueError
+            originals[account] = value
+        if updated is not None:
+            slot = UNIFIED_ACCOUNT if _payload(updated).get("unified") is True else AGY_ACCOUNT
+            originals[slot] = updated
+        # Validate both backups before altering either slot. Keep the marker
+        # through partial restores so the next lock holder can retry.
+        for account, value in originals.items():
+            if value is None:
+                macos_keychain.delete_password(AGY_SERVICE, account)
+            elif account == AGY_ACCOUNT:
+                _write_live(value)
+            else:
+                macos_keychain.set_password(AGY_SERVICE, account, value)
+    except (ValueError, *macos_keychain.KEYCHAIN_ERRORS):
         raise AntigravityAccountsError(RECOVERY_FAILED) from None
-    marker.unlink(missing_ok=True)
-    macos_keychain.delete_password(STORE_SERVICE, RESTORE_ACCOUNT)
+    _clear_swap()
     return True
 
 
 def _begin_swap(live: str | None) -> None:
-    """Back up the live login (or note that there was none) before swapping."""
-    if live is not None:
-        macos_keychain.set_password(STORE_SERVICE, RESTORE_ACCOUNT, live)
-        mode = "restore"
-    else:
-        mode = "delete"
-    # The marker must not claim a backup that was never written.
-    _write_marker(mode)
+    """Keep both originals in Keychain. Only presence flags go on disk."""
+    unified = macos_keychain.get_password(AGY_SERVICE, UNIFIED_ACCOUNT)
+    classic = live
+    if unified is None and _payload(live).get("unified") is True:
+        raise AntigravityAccountsError(LOGIN_CHANGED)
+    if unified is not None:
+        if unified != live:
+            raise AntigravityAccountsError(LOGIN_CHANGED)
+        classic = macos_keychain.get_password(AGY_SERVICE, AGY_ACCOUNT)
+        macos_keychain.set_password(STORE_SERVICE, UNIFIED_BACKUP, unified)
+    if classic is not None:
+        macos_keychain.set_password(STORE_SERVICE, RESTORE_ACCOUNT, classic)
+    _write_marker(
+        "restore" if classic is not None else "delete",
+        unified="restore" if unified is not None else "delete",
+    )
 
 
 def _end_swap(live: str | None) -> None:
-    """Put the original live login back and clear the swap state.
-
-    The backup item and marker are cleared only after the live item has been
-    written. A failed restore raises with both left in place so the next run
-    (``recover_pending_swap``) retries instead of losing the only copy.
-    """
-    try:
-        if live is not None:
-            _write_live(live)
-        else:
-            _delete_live()
-    except macos_keychain.KEYCHAIN_ERRORS:
-        raise AntigravityAccountsError(RECOVERY_FAILED) from None
-    _restore_path().unlink(missing_ok=True)
-    macos_keychain.delete_password(STORE_SERVICE, RESTORE_ACCOUNT)
+    """Restore original slots and keep a refresh of the active credential."""
+    recover_pending_swap(updated=live)
 
 
 # ---------------------------------------------------------------- commands
@@ -593,7 +613,7 @@ def list_usage(
                                 )
                             break
                         try:
-                            _write_live(blob)
+                            _install_saved(blob)
                             try:
                                 usage = gemini_usage.get_antigravity_usage(
                                     agy_path=agy_path,
@@ -721,9 +741,10 @@ def login(
             created = _add_to_registry(new_email)
             keep_new = original is None or _same_email(orig_email, new_email)
         finally:
-            if keep_new:
-                _restore_path().unlink(missing_ok=True)
-                macos_keychain.delete_password(STORE_SERVICE, RESTORE_ACCOUNT)
+            if keep_new and original is not None:
+                _end_swap(new)
+            elif keep_new:
+                _clear_swap()
             else:
                 # A failed restore leaves recovery to the next locked operation.
                 _end_swap(original)
