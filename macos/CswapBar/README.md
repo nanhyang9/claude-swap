@@ -146,17 +146,17 @@ account clears that reading. Pending recovery blocks reads and switching.
 
 ### Sync Antigravity with Orca
 
-Use **Sync** to change both the shared terminal `agy` login and Orca's
+Use **Switch** at the bottom of an inactive card to change both the shared terminal `agy` login and Orca's
 selection for new agents. Save your current login first with
 `cswap antigravity add`. Switching requires unified logins, Orca in
 `/Applications` and a unique matching email in each list. Wait until
 other sign-ins finish. Existing chats can retain their previous login.
 Start a new agent if a running chat has not picked up the change.
 
-**ORCA** marks Orca's selection. **AGY** reflects the last observed CLI
+**ORCA** marks Orca's selection. **ACTIVE** reflects the last observed CLI
 login. The menu bar follows the active login. Refresh after signing in
-outside the app. If the two disagree, use **Sync** even when the target
-is already selected in Orca. Check both indicators after any failure.
+outside the app. If the two disagree, use **Switch** on the desired inactive
+account or the sync icon on the active card to keep the current agy login. Check both indicators after any failure.
 The selection and CLI status cannot prove which account an existing
 chat uses for a particular request.
 

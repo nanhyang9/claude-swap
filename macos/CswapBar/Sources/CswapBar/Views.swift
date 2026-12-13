@@ -243,7 +243,7 @@ struct ContentView: View {
                 email: account.email,
                 isActive: account.active,
                 showsCachedUsage: account.showsCachedUsage,
-                showsActive: store.antigravityAccounts.count > 1,
+                showsActive: account.usage?.isLegacyGemini != true,
                 canRemove: account.saved && account.email != nil,
                 actionsDisabled: store.busyMessage != nil,
                 lastSuccess: nil,
@@ -699,37 +699,17 @@ struct GeminiCard: View {
                 ProviderIconView(provider: .gemini, size: 14)
                 Text(verbatim: usage?.displayTitle ?? "Antigravity")
                     .font(.system(size: 13, weight: .semibold))
-                if let plan = usage?.plan {
-                    Pill(text: plan.uppercased(), color: Theme.activeAccent)
-                }
                 if showsActive && isActive {
-                    Pill(text: "AGY", color: Theme.activeAccent)
+                    Pill(text: "ACTIVE", color: Theme.activeAccent)
+                        .help("Current agy login")
                 }
                 if orcaSelected {
                     Pill(text: "ORCA", color: Theme.success)
                 }
-                Spacer()
-                if canSyncOrca {
-                    Button(orcaSelected ? "Sync" : "Switch") { onSyncOrca() }
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
-                        .font(.system(size: 10))
-                        .help(orcaSelected
-                              ? "Re-apply Orca's selection and the shared agy login"
-                              : "Also switches the shared agy login; existing chats may keep their account until restarted")
-                        .disabled(actionsDisabled)
+                if let plan = usage?.plan {
+                    Pill(text: plan.uppercased(), color: .secondary)
                 }
-                if canRemove {
-                    Button {
-                        confirmingRemove = true
-                    } label: {
-                        Image(systemName: "trash")
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 10))
-                    .help("Remove this Antigravity account from Claude Swap")
-                    .disabled(actionsDisabled)
-                }
+                Spacer(minLength: 4)
             }
             if let email = displayEmail {
                 Text(verbatim: email)
@@ -739,10 +719,7 @@ struct GeminiCard: View {
                     .truncationMode(.middle)
             }
             if showsOrcaMismatch {
-                note("Orca selected this account, but agy did not report it as active. Sync changes the shared login.")
-            }
-            if canSyncOrca && !orcaSelected {
-                note("Switch changes the shared agy login. Existing chats may retain their previous login.")
+                note("Orca selected this account, but agy did not report it as active.")
             }
             if let chatAuth, let text = chatAuthNote(chatAuth) {
                 note(text)
@@ -809,6 +786,35 @@ struct GeminiCard: View {
             }
             if confirmingRemove {
                 removeConfirmation
+            } else if canRemove || canSyncOrca {
+                HStack(spacing: 8) {
+                    Spacer()
+                    if canRemove {
+                        Button {
+                            confirmingRemove = true
+                        } label: {
+                            Image(systemName: "trash")
+                        }
+                        .controlSize(.small)
+                        .help("Remove this Antigravity account from Claude Swap")
+                    }
+                    if canSyncOrca {
+                        if isActive {
+                            Button(action: onSyncOrca) {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                            }
+                            .controlSize(.small)
+                            .accessibilityLabel("Sync Orca with the active agy account")
+                            .help("Sync Orca with the active agy account")
+                        } else {
+                            Button("Switch", action: onSyncOrca)
+                                .controlSize(.small)
+                                .buttonStyle(.borderedProminent)
+                                .help("Switch Orca and the shared agy login. Existing chats may keep their previous login.")
+                        }
+                    }
+                }
+                .disabled(actionsDisabled)
             }
         }
         .card(highlighted: showsActive && isActive)
