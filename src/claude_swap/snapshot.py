@@ -88,7 +88,8 @@ def _claude() -> dict:
     # The individual ``list --json`` payload carries the schedule as an
     # additive top-level field; the integrated envelope puts it beside data.
     data = dict(data)
-    schedule = data.pop("schedule", None)
+    # A supported CLI with no active plan still uses the normal interval.
+    schedule = data.pop("schedule", {"urgent": False})
     result: dict = {"ok": True, "data": data}
     if isinstance(schedule, dict):
         result["schedule"] = schedule

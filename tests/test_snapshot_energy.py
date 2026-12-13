@@ -601,3 +601,30 @@ def test_end_swap_failure_keeps_backup_and_marker(block_real_keychain, monkeypat
 
     assert store.get_password(aa.STORE_SERVICE, aa.RESTORE_ACCOUNT) == live
     assert aa._restore_path().exists()
+
+
+def test_no_active_plan_uses_normal_snapshot_interval(monkeypatch):
+    class EmptySwitcher:
+        def list_accounts(self, *, json_output):
+            return {"accounts": []}
+
+    monkeypatch.setattr(snap, "ClaudeAccountSwitcher", EmptySwitcher)
+    assert snap.snapshot(["claude"])["results"]["claude"]["schedule"] == {"urgent": False}
+
+
+def test_contended_list_recovers_before_first_read_after_unlock(block_real_keychain):
+    original = _blob("a@example.com")
+    runner = FakeAgy(block_real_keychain)
+    with aa._lock(1):
+        aa._begin_swap(original)
+        aa._write_live(_blob("b@example.com"))
+        with pytest.raises(aa.AntigravityAccountsError, match="in progress"):
+            aa.list_usage(runner=runner, lock_timeout=0.01)
+        assert runner.calls == []
+        assert aa._restore_path().exists()
+    # Model process exit before _end_swap and the next client's first read.
+    rows = aa.list_usage(runner=runner)
+    assert runner.calls == ["a@example.com"]
+    assert len(rows) == 1 and rows[0].active and not rows[0].saved
+    assert aa._read_live() == original
+    assert not aa._restore_path().exists()
