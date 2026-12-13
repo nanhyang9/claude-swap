@@ -6,11 +6,11 @@ precedence over the legacy login when both exist. This module keeps a copy of ea
 login blob under its own Keychain item (service ``claude-swap-antigravity``,
 account = email address) and lists usage per account.
 
-Reading an inactive account's quota means temporarily putting that account's
-blob into ``agy``'s own Keychain item, running ``agy usage --json``, and
-putting the live value back. A marker file plus a backup item make that swap
-recoverable if the process dies mid-read, and a file lock keeps two cswap
-processes (or a concurrent ``agy login`` in Terminal) from interleaving.
+Only the account ``agy`` is currently signed in to is queried. Inactive saved
+accounts never have their login put into ``agy``'s Keychain item: their quota
+is read from a small local cache of the last successful active read, so a
+usage refresh cannot change (or race with) the shared login. The saved login
+blob is still read to verify that the cached row belongs to the account.
 """
 
 from __future__ import annotations
@@ -64,6 +64,9 @@ RECOVERY_FAILED = (
     "A previous Antigravity account restore could not be completed. "
     "Try again before reading or changing accounts."
 )
+INACTIVE_USAGE_UNAVAILABLE = (
+    "No cached usage for this saved account. Switch to it to read its quota."
+)
 
 
 class AntigravityAccountsError(gemini_usage.GeminiUsageError):
@@ -88,6 +91,163 @@ def _restore_path() -> Path:
 
 def _lock_path() -> Path:
     return state_dir() / ".lock"
+
+
+def _usage_cache_path() -> Path:
+    return state_dir() / "usage-cache.json"
+
+
+# Inactive rows never start ``agy``. They can only show the last successful
+# active read, and only while that reading is recent enough to be useful.
+USAGE_CACHE_MAX_AGE_S = 6 * 60 * 60.0
+
+
+# ---------------------------------------------------------------- usage cache
+
+
+def _cache_key(email: str) -> str:
+    return email.strip().lower()
+
+
+def _load_usage_cache() -> dict[str, dict[str, Any]]:
+    """Read the local cache; any unreadable/corrupt file is simply empty."""
+    try:
+        data = json.loads(_usage_cache_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    raw = data.get("accounts")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        key: value
+        for key, value in raw.items()
+        if isinstance(key, str) and isinstance(value, dict)
+    }
+
+
+def _save_usage_cache(entries: dict[str, dict[str, Any]]) -> None:
+    directory = state_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = {"version": 1, "accounts": entries}
+    fsutil.atomic_write_text(_usage_cache_path(), json.dumps(payload) + "\n")
+
+
+def _usage_from_json(data: dict[str, Any]) -> gemini_usage.GeminiUsage | None:
+    """Rebuild a cached :class:`GeminiUsage`, keeping its original fetch time."""
+    fetched_at = gemini_usage._parse_iso_ts(data.get("fetchedAt"))
+    if fetched_at is None:
+        return None
+    email = data.get("email")
+    plan = data.get("plan")
+    project_id = data.get("projectId")
+    if email is not None and not isinstance(email, str):
+        return None
+    if plan is not None and not isinstance(plan, str):
+        return None
+    if project_id is not None and not isinstance(project_id, str):
+        return None
+    raw_buckets = data.get("buckets")
+    if not isinstance(raw_buckets, list):
+        return None
+    buckets: list[gemini_usage.QuotaBucket] = []
+    for raw in raw_buckets:
+        if not isinstance(raw, dict):
+            return None
+        model_id = raw.get("modelId")
+        label = raw.get("label")
+        used = raw.get("usedPercent")
+        remaining = raw.get("remainingFraction")
+        token_type = raw.get("tokenType")
+        group = raw.get("group")
+        window = raw.get("window")
+        if not isinstance(model_id, str) or not isinstance(label, str):
+            return None
+        if isinstance(used, bool) or not isinstance(used, (int, float)):
+            return None
+        if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+            return None
+        if not 0 <= used <= 100 or not 0 <= remaining <= 1:
+            return None
+        if token_type is not None and not isinstance(token_type, str):
+            return None
+        if group is not None and not isinstance(group, str):
+            return None
+        if window is not None and not isinstance(window, str):
+            return None
+        buckets.append(
+            gemini_usage.QuotaBucket(
+                model_id=model_id,
+                label=label,
+                used_percent=float(used),
+                remaining_fraction=float(remaining),
+                reset_at=gemini_usage._parse_iso_ts(raw.get("resetsAt")),
+                token_type=token_type,
+                group=group,
+                window=window,
+            )
+        )
+    return gemini_usage.GeminiUsage(
+        email=email,
+        plan=plan,
+        project_id=project_id,
+        buckets=buckets,
+        fetched_at=fetched_at,
+        provider="antigravity",
+    )
+
+
+def _cached_usage(
+    email: str, *, now: float | None = None
+) -> gemini_usage.GeminiUsage | None:
+    """The cached usage for ``email``, or ``None`` when absent/stale/mismatched.
+
+    The record must name the same account as the row it is served for; a
+    cached row is never shown under a different email. Cache failures are
+    deliberately silent: they only mean "no cached usage".
+    """
+    record = _load_usage_cache().get(_cache_key(email))
+    if record is None or not isinstance(record.get("email"), str):
+        return None
+    if not _same_email(record["email"], email):
+        return None
+    raw_usage = record.get("usage")
+    if not isinstance(raw_usage, dict):
+        return None
+    usage = _usage_from_json(raw_usage)
+    if usage is None:
+        return None
+    if usage.email is not None and not _same_email(usage.email, email):
+        return None
+    reference = time.time() if now is None else now
+    if not 0 <= reference - usage.fetched_at <= USAGE_CACHE_MAX_AGE_S:
+        return None
+    return usage
+
+
+def _write_cached_usage(email: str, usage: gemini_usage.GeminiUsage) -> None:
+    """Remember a successful active read. Never fail the read over cache I/O."""
+    try:
+        entries = _load_usage_cache()
+        entries[_cache_key(email)] = {
+            "email": email,
+            "usage": usage.to_json(),
+        }
+        _save_usage_cache(entries)
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _delete_cached_usage(email: str) -> None:
+    """Forget one account's cached usage; harmless when there is nothing saved."""
+    try:
+        entries = _load_usage_cache()
+        if entries.pop(_cache_key(email), None) is None:
+            return
+        _save_usage_cache(entries)
+    except (OSError, ValueError, TypeError):
+        pass
 
 
 # ---------------------------------------------------------------- login blobs
@@ -223,15 +383,6 @@ def _write_live(blob: str) -> None:
 def _delete_live() -> None:
     macos_keychain.delete_password(AGY_SERVICE, UNIFIED_ACCOUNT)
     macos_keychain.delete_password(AGY_SERVICE, AGY_ACCOUNT)
-
-
-def _install_saved(blob: str) -> None:
-    if _payload(blob).get("unified") is True:
-        macos_keychain.set_password(AGY_SERVICE, UNIFIED_ACCOUNT, blob)
-        macos_keychain.delete_password(AGY_SERVICE, AGY_ACCOUNT)
-    else:
-        _write_live(blob)
-        macos_keychain.delete_password(AGY_SERVICE, UNIFIED_ACCOUNT)
 
 
 # ---------------------------------------------------------------- lock + crash recovery
@@ -394,6 +545,7 @@ def remove(email: str) -> str:
             stored = entry["email"]
             _remove_from_registry(stored)
             macos_keychain.delete_password(STORE_SERVICE, stored)
+            _delete_cached_usage(stored)
             return stored
         raise AntigravityAccountsError(
             "No saved Antigravity account matches that email."
@@ -455,11 +607,12 @@ def list_usage(
 ) -> list[AccountRow]:
     """Return one :class:`AccountRow` per saved account plus the live one.
 
-    ``budget_s`` is an optional monotonic-wall-clock budget for the whole
-    pass (lock wait included). ``recovery_margin_s`` is held back so the
-    final ``_end_swap`` can put the live login back; once less than that
-    remains, no new account swap is started and unqueried rows carry a fixed
-    error instead. ``clock`` is injectable for tests.
+    Only the live account is queried through ``agy``. Inactive saved accounts
+    are served from the last successful active read in a local cache, after
+    verifying that their saved login still names them. ``budget_s`` is an
+    optional monotonic-wall-clock budget for the whole pass (lock wait
+    included), and ``recovery_margin_s`` is held back from the active query.
+    ``clock`` is injectable for tests.
     """
     if not supported() or (
         runner is None and gemini_usage.find_agy(agy_path) is None
@@ -471,10 +624,6 @@ def list_usage(
 
     def remaining() -> float | None:
         return None if deadline is None else deadline - now_fn()
-
-    def can_start_swap() -> bool:
-        left = remaining()
-        return left is None or left - recovery_margin_s >= timeout_s
 
     def call_timeout() -> float | None:
         left = remaining()
@@ -493,7 +642,10 @@ def list_usage(
             raise AntigravityAccountsError(BUDGET_EXHAUSTED)
 
     with _lock(lock_wait):
-        recover_pending_swap()
+        if _restore_path().exists():
+            # Reading usage must never write the shared login. A pending
+            # restore is only cleared by an explicit account operation.
+            raise AntigravityAccountsError(RECOVERY_FAILED)
         live = _read_live()
         live_email = blob_email(live)
         saved = load_accounts()
@@ -513,14 +665,8 @@ def list_usage(
                 raise AntigravityAccountsError(_safe_usage_error(e)) from None
             return []
 
-        order: list[tuple[str, bool]] = []
-        if live_email is not None and live_lower not in saved_lower:
-            order.append((live_email, False))
-        order.extend((email, True) for email in saved)
-
         active_usage: gemini_usage.GeminiUsage | None = None
         active_error: str | None = None
-        external_change = False
         if live_email is not None:
             effective = call_timeout()
             if effective is None:
@@ -540,123 +686,56 @@ def list_usage(
             after_email = blob_email(after)
             if after is not None and _same_email(after_email, live_email):
                 # The active account's token may have refreshed during the
-                # read. Use that live value both for the saved blob and for the
-                # restore backup the inactive pass writes back later.
-                live = after
+                # read. Keep the saved blob in step without touching the live
+                # item, and remember the successful reading for this account.
                 if live_lower in saved_lower:
                     macos_keychain.set_password(
                         STORE_SERVICE, _stored_email(saved, live_email), after
                     )
+                    if active_usage is not None:
+                        _write_cached_usage(live_email, active_usage)
             else:
-                # The live item now belongs to some other account: keep the
-                # externally written value, stop swapping, and do not label
-                # the active row with usage we can no longer vouch for.
-                external_change = True
+                # The live login changed while it was being read. Keep the
+                # externally written value, never cache the old account's
+                # quota, and drop the active marker from that stale row.
                 active_usage = None
                 active_error = LOGIN_CHANGED
+                live_email = after_email
+                live_lower = after_email.lower() if after_email is not None else None
 
         inactive_saved = [
             email
             for email in saved
             if live_lower is None or email.lower() != live_lower
         ]
-        inactive_results: dict[str, tuple[gemini_usage.GeminiUsage | None, str | None]] = {}
-        if inactive_saved:
-            if external_change or not can_start_swap():
-                reason = LOGIN_CHANGED if external_change else BUDGET_EXHAUSTED
-                for email in inactive_saved:
-                    inactive_results[email.lower()] = (None, reason)
+        inactive_results: dict[
+            str, tuple[gemini_usage.GeminiUsage | None, str | None]
+        ] = {}
+        for email in inactive_saved:
+            key = email.lower()
+            try:
+                blob = macos_keychain.get_password(STORE_SERVICE, email)
+            except macos_keychain.KEYCHAIN_ERRORS:
+                inactive_results[key] = (None, SAVED_LOGIN_UNREADABLE)
+                continue
+            if blob is None:
+                inactive_results[key] = (None, SAVED_LOGIN_MISSING)
+                continue
+            if not _same_email(blob_email(blob), email):
+                # Never serve a cache row under an account whose stored login
+                # belongs to somebody else.
+                inactive_results[key] = (None, SAVED_LOGIN_MISMATCH)
+                continue
+            usage = _cached_usage(email)
+            if usage is None:
+                inactive_results[key] = (None, INACTIVE_USAGE_UNAVAILABLE)
             else:
-                restore_value = live
-                _begin_swap(restore_value)
-                try:
-                    for index, email in enumerate(inactive_saved):
-                        if not can_start_swap():
-                            for rest in inactive_saved[index:]:
-                                inactive_results[rest.lower()] = (
-                                    None,
-                                    BUDGET_EXHAUSTED,
-                                )
-                            break
-                        usage: gemini_usage.GeminiUsage | None = None
-                        row_error: str | None = None
-                        try:
-                            blob = macos_keychain.get_password(
-                                STORE_SERVICE, email
-                            )
-                        except macos_keychain.KEYCHAIN_ERRORS:
-                            blob = None
-                            row_error = SAVED_LOGIN_UNREADABLE
-                        if blob is None:
-                            if row_error is None:
-                                row_error = SAVED_LOGIN_MISSING
-                            inactive_results[email.lower()] = (None, row_error)
-                            continue
-                        stored_email = blob_email(blob)
-                        if not _same_email(
-                            stored_email, email
-                        ):
-                            # A stored keychain item must never be installed for
-                            # a different account, or its quota would be
-                            # attributed to the wrong row.
-                            inactive_results[email.lower()] = (
-                                None,
-                                SAVED_LOGIN_MISMATCH,
-                            )
-                            continue
-                        effective = call_timeout()
-                        if effective is None or effective < timeout_s:
-                            for rest in inactive_saved[index:]:
-                                inactive_results[rest.lower()] = (
-                                    None,
-                                    BUDGET_EXHAUSTED,
-                                )
-                            break
-                        try:
-                            _install_saved(blob)
-                            try:
-                                usage = gemini_usage.get_antigravity_usage(
-                                    agy_path=agy_path,
-                                    timeout_s=effective,
-                                    runner=runner,
-                                )
-                            except gemini_usage.GeminiUsageError as e:
-                                row_error = _safe_usage_error(e)
-                            after = _read_live()
-                            after_email = blob_email(after)
-                            if after is not None and _same_email(
-                                after_email, email
-                            ):
-                                if _usage_mismatch(usage, email):
-                                    usage = None
-                                    row_error = USAGE_MISMATCH
-                                else:
-                                    macos_keychain.set_password(
-                                        STORE_SERVICE, email, after
-                                    )
-                            else:
-                                # agy rewrote the live item (to the original
-                                # live account or a third one) while we were
-                                # reading this row. Keep that value, reject the
-                                # quota, and stop starting further swaps.
-                                if after_email is not None:
-                                    restore_value = after
-                                usage = None
-                                row_error = LOGIN_CHANGED
-                                external_change = True
-                        except macos_keychain.KEYCHAIN_ERRORS:
-                            usage = None
-                            row_error = SAVED_LOGIN_UNREADABLE
-                        inactive_results[email.lower()] = (usage, row_error)
-                        if external_change:
-                            for rest in inactive_saved[index + 1 :]:
-                                inactive_results[rest.lower()] = (
-                                    None,
-                                    LOGIN_CHANGED,
-                                )
-                            break
-                finally:
-                    _end_swap(restore_value)
+                inactive_results[key] = (usage, None)
+
+        order: list[tuple[str, bool]] = []
+        if live_email is not None and live_lower not in saved_lower:
+            order.append((live_email, False))
+        order.extend((email, True) for email in saved)
 
         rows: list[AccountRow] = []
         for email, is_saved in order:

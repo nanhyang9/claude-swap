@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import json
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -65,7 +66,7 @@ def _agy_payload(email: str | None, frac: float = 0.75) -> dict[str, Any]:
 
 
 def _usage_for(email: str | None, frac: float = 0.75) -> gu.GeminiUsage:
-    return gu.parse_antigravity_usage(_agy_payload(email, frac), now=1_750_000_000.0)
+    return gu.parse_antigravity_usage(_agy_payload(email, frac))
 
 
 def _seed_accounts(*emails: str) -> None:
@@ -151,10 +152,12 @@ def test_remove_forgets_saved_login_but_leaves_live(block_real_keychain):
     store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, live)
     store.set_password(aa.STORE_SERVICE, "a@example.com", live)
     _seed_accounts("a@example.com")
+    aa._write_cached_usage("a@example.com", _usage_for("a@example.com"))
 
     assert aa.remove("a@example.com") == "a@example.com"
     assert aa.load_accounts() == []
     assert store.get_password(aa.STORE_SERVICE, "a@example.com") is None
+    assert aa._cached_usage("a@example.com") is None
     assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == live
 
     with pytest.raises(aa.AntigravityAccountsError, match="No saved Antigravity account"):
@@ -172,6 +175,9 @@ def test_list_usage_reads_active_and_saved_accounts(block_real_keychain):
         aa.STORE_SERVICE, "b@example.com", _blob("b@example.com", "b-old")
     )
     _seed_accounts("a@example.com", "b@example.com")
+    aa._write_cached_usage(
+        "b@example.com", _usage_for("b@example.com", _FRACTIONS["b@example.com"])
+    )
     runner = FakeAgy(store)
 
     rows = aa.list_usage(runner=runner)
@@ -186,36 +192,35 @@ def test_list_usage_reads_active_and_saved_accounts(block_real_keychain):
     assert rows[0].usage.buckets[0].remaining_fraction == _FRACTIONS["a@example.com"]
     assert rows[1].usage.buckets[0].remaining_fraction == _FRACTIONS["b@example.com"]
 
-    assert runner.calls.count("b@example.com") == 1
+    # Only the active account was queried; the inactive row came from cache.
+    assert runner.calls == ["a@example.com"]
     assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == original_a
     assert store.get_password(aa.STORE_SERVICE, aa.RESTORE_ACCOUNT) is None
     assert not aa._restore_path().exists()
 
 
-def test_list_usage_saves_refreshed_token_for_inactive_account(block_real_keychain):
+def test_list_usage_serves_inactive_from_cache_without_touching_saved_login(
+    block_real_keychain,
+):
     store = block_real_keychain
     original_a = _blob("a@example.com", "a-old")
+    saved_b = _blob("b@example.com", "b-old")
     store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, original_a)
-    store.set_password(
-        aa.STORE_SERVICE, "b@example.com", _blob("b@example.com", "b-old")
-    )
+    store.set_password(aa.STORE_SERVICE, "b@example.com", saved_b)
     _seed_accounts("a@example.com", "b@example.com")
-    refreshed_b = _blob("b@example.com", "b-new")
+    aa._write_cached_usage("b@example.com", _usage_for("b@example.com", 0.5))
 
-    def on_call(email: str | None, st: Any) -> None:
-        if email == "b@example.com":
-            st.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, refreshed_b)
+    rows = aa.list_usage(runner=FakeAgy(store))
 
-    rows = aa.list_usage(runner=FakeAgy(store, on_call=on_call))
-
-    assert store.get_password(aa.STORE_SERVICE, "b@example.com") == refreshed_b
     assert rows[1].error is None
     assert rows[1].usage is not None
+    assert rows[1].usage.buckets[0].remaining_fraction == 0.5
+    assert store.get_password(aa.STORE_SERVICE, "b@example.com") == saved_b
     assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == original_a
     assert not aa._restore_path().exists()
 
 
-def test_list_usage_flags_row_when_agy_switches_back_to_live_account(
+def test_list_usage_invalidates_active_marker_when_live_login_changes(
     block_real_keychain,
 ):
     store = block_real_keychain
@@ -225,27 +230,27 @@ def test_list_usage_flags_row_when_agy_switches_back_to_live_account(
         aa.STORE_SERVICE, "b@example.com", _blob("b@example.com", "b-old")
     )
     _seed_accounts("a@example.com", "b@example.com")
-    refreshed_a = _blob("a@example.com", "a-new")
+    switched_b = _blob("b@example.com", "b-live")
 
     def on_call(email: str | None, st: Any) -> None:
-        if email == "b@example.com":
-            st.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, refreshed_a)
+        if email == "a@example.com":
+            st.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, switched_b)
 
     rows = aa.list_usage(runner=FakeAgy(store, on_call=on_call))
 
-    b_row = rows[1]
+    a_row, b_row = rows
+    assert a_row.email == "a@example.com"
+    assert a_row.active is False
+    assert b_row.email == "b@example.com"
+    assert b_row.active is True
     assert b_row.usage is None
-    assert (
-        b_row.error
-        == "Antigravity changed its login while this account was being read. "
-        "Refresh to try again."
-    )
-    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == refreshed_a
+    assert b_row.error == aa.LOGIN_CHANGED
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == switched_b
     assert store.get_password(aa.STORE_SERVICE, aa.RESTORE_ACCOUNT) is None
     assert not aa._restore_path().exists()
 
 
-def test_list_usage_restores_live_after_unexpected_exception(
+def test_list_usage_propagates_unexpected_error_without_keychain_writes(
     block_real_keychain, monkeypatch
 ):
     store = block_real_keychain
@@ -257,10 +262,7 @@ def test_list_usage_restores_live_after_unexpected_exception(
     _seed_accounts("a@example.com", "b@example.com")
 
     def fake_usage(*, agy_path=None, timeout_s=20.0, runner=None):
-        email = aa.blob_email(store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT))
-        if email == "b@example.com":
-            raise RuntimeError("boom")
-        return _usage_for(email, _FRACTIONS["a@example.com"])
+        raise RuntimeError("boom")
 
     monkeypatch.setattr(gu, "get_antigravity_usage", fake_usage)
 
@@ -281,6 +283,7 @@ def test_list_usage_prepends_live_account_not_in_registry(block_real_keychain):
         aa.STORE_SERVICE, "a@example.com", _blob("a@example.com", "a-old")
     )
     _seed_accounts("a@example.com")
+    aa._write_cached_usage("a@example.com", _usage_for("a@example.com", 0.75))
 
     rows = aa.list_usage(runner=FakeAgy(store))
 
@@ -289,6 +292,201 @@ def test_list_usage_prepends_live_account_not_in_registry(block_real_keychain):
     assert rows[0].usage is not None and rows[0].usage.email == "c@example.com"
     assert rows[1].active is False and rows[1].saved is True
     assert rows[1].usage is not None and rows[1].usage.email == "a@example.com"
+
+
+def test_inactive_account_without_cache_reports_fixed_error(block_real_keychain):
+    store = block_real_keychain
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-live")
+    )
+    store.set_password(
+        aa.STORE_SERVICE, "b@example.com", _blob("b@example.com", "b-old")
+    )
+    _seed_accounts("a@example.com", "b@example.com")
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    assert rows[1].usage is None
+    assert rows[1].error == aa.INACTIVE_USAGE_UNAVAILABLE
+
+
+def test_inactive_cache_older_than_max_age_is_not_served(block_real_keychain):
+    store = block_real_keychain
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-live")
+    )
+    store.set_password(
+        aa.STORE_SERVICE, "b@example.com", _blob("b@example.com", "b-old")
+    )
+    _seed_accounts("a@example.com", "b@example.com")
+
+    stale = gu.parse_antigravity_usage(
+        _agy_payload("b@example.com", 0.5),
+        now=time.time() - aa.USAGE_CACHE_MAX_AGE_S - 1.0,
+    )
+    aa._write_cached_usage("b@example.com", stale)
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    assert rows[1].usage is None
+    assert rows[1].error == aa.INACTIVE_USAGE_UNAVAILABLE
+
+
+def test_inactive_cache_for_another_account_is_not_served(block_real_keychain):
+    store = block_real_keychain
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-live")
+    )
+    store.set_password(
+        aa.STORE_SERVICE, "b@example.com", _blob("b@example.com", "b-old")
+    )
+    _seed_accounts("a@example.com", "b@example.com")
+    aa._save_usage_cache(
+        {
+            "b@example.com": {
+                "email": "c@example.com",
+                "usage": _usage_for("c@example.com", 0.25).to_json(),
+            }
+        }
+    )
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    assert rows[1].usage is None
+    assert rows[1].error == aa.INACTIVE_USAGE_UNAVAILABLE
+
+
+@pytest.mark.parametrize("raw", ["{not json", '{"accounts":{"b@example.com":{"email":1}}}'])
+def test_corrupt_cache_is_harmless(block_real_keychain, raw):
+    store = block_real_keychain
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-live")
+    )
+    store.set_password(
+        aa.STORE_SERVICE, "b@example.com", _blob("b@example.com", "b-old")
+    )
+    _seed_accounts("a@example.com", "b@example.com")
+    aa.state_dir().mkdir(parents=True, exist_ok=True)
+    aa._usage_cache_path().write_text(raw, encoding="utf-8")
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    assert rows[0].usage is not None
+    assert rows[1].usage is None
+    assert rows[1].error == aa.INACTIVE_USAGE_UNAVAILABLE
+
+
+def test_cache_write_failure_does_not_break_the_active_read(
+    block_real_keychain, monkeypatch
+):
+    store = block_real_keychain
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-live")
+    )
+    _seed_accounts("a@example.com")
+
+    def deny(_entries):
+        raise OSError("denied")
+
+    monkeypatch.setattr(aa, "_save_usage_cache", deny)
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    assert rows[0].usage is not None
+    assert rows[0].error is None
+    assert not aa._usage_cache_path().exists()
+
+
+def test_three_accounts_keep_their_own_cached_rows(block_real_keychain):
+    store = block_real_keychain
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-live")
+    )
+    for email in ("b@example.com", "c@example.com"):
+        store.set_password(aa.STORE_SERVICE, email, _blob(email, f"{email}-old"))
+    _seed_accounts("a@example.com", "b@example.com", "c@example.com")
+    runner = FakeAgy(store)
+
+    first = aa.list_usage(runner=runner)
+    assert [
+        row.usage.buckets[0].remaining_fraction if row.usage else None
+        for row in first
+    ] == [_FRACTIONS["a@example.com"], None, None]
+
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("b@example.com", "b-live")
+    )
+    second = aa.list_usage(runner=runner)
+
+    assert [row.email for row in second] == [
+        "a@example.com",
+        "b@example.com",
+        "c@example.com",
+    ]
+    assert [row.active for row in second] == [False, True, False]
+    assert [
+        row.usage.buckets[0].remaining_fraction if row.usage else None
+        for row in second
+    ] == [_FRACTIONS["a@example.com"], _FRACTIONS["b@example.com"], None]
+    assert runner.calls == ["a@example.com", "b@example.com"]
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == _blob(
+        "b@example.com", "b-live"
+    )
+
+
+def test_usage_cache_is_private_and_has_no_login_secrets(block_real_keychain):
+    store = block_real_keychain
+    _seed_accounts("a@example.com")
+    live = _blob("a@example.com", "super-secret-refresh-token")
+    store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, live)
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    assert rows[0].usage is not None
+    path = aa._usage_cache_path()
+    text = path.read_text(encoding="utf-8")
+    assert "super-secret-refresh-token" not in text
+    assert "refresh_token" not in text
+    assert aa.BLOB_PREFIX not in text
+    assert live not in text
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_repeated_active_refreshes_never_write_the_shared_login(
+    block_real_keychain, monkeypatch
+):
+    store = block_real_keychain
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-0")
+    )
+    _seed_accounts("a@example.com")
+    writes: list[tuple[str, str]] = []
+    real_set_password = aa.macos_keychain.set_password
+
+    def record(service: str, account: str, password: str) -> None:
+        writes.append((service, account))
+        real_set_password(service, account, password)
+
+    monkeypatch.setattr(aa.macos_keychain, "set_password", record)
+    calls = [0]
+
+    def refresh(email: str | None, st: Any) -> None:
+        calls[0] += 1
+        st.set_password(
+            aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", f"a-{calls[0]}")
+        )
+
+    runner = FakeAgy(store, on_call=refresh)
+    for _ in range(120):
+        rows = aa.list_usage(runner=runner)
+
+    assert rows[0].usage is not None
+    assert writes == [(aa.STORE_SERVICE, "a@example.com")] * 120
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == _blob(
+        "a@example.com", "a-120"
+    )
+    assert store.get_password(aa.STORE_SERVICE, aa.RESTORE_ACCOUNT) is None
+    assert not aa._restore_path().exists()
 
 
 # ---------------------------------------------------------------- crash recovery
@@ -451,6 +649,8 @@ def test_unified_and_classic_coexist_and_recover(block_real_keychain):
     store.set_password(aa.AGY_SERVICE, "antigravity-unified", new)
     assert aa.add_current() == ("b@example.com", True)
 
+    aa._write_cached_usage("a@example.com", _usage_for("a@example.com", 0.75))
+
     def run(argv, **kwargs):
         return _Proc(stdout=json.dumps(_agy_payload(aa.blob_email(aa._read_live()))))
 
@@ -493,6 +693,7 @@ def test_second_unified_login_and_usage_restore_first(block_real_keychain):
 
     assert aa.login(interactive=sign_in, out=lambda _: None) == ("b@example.com", True)
     assert aa._read_live() == first
+    aa._write_cached_usage("b@example.com", _usage_for("b@example.com", 0.5))
 
     def run(argv, **kwargs):
         return _Proc(stdout=json.dumps(_agy_payload(aa.blob_email(aa._read_live()))))

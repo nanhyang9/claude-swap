@@ -75,7 +75,7 @@ def _agy_payload(email: str | None, frac: float = 0.75) -> dict[str, Any]:
 
 
 def _usage_for(email: str | None, frac: float = 0.75) -> gu.GeminiUsage:
-    return gu.parse_antigravity_usage(_agy_payload(email, frac), now=1_750_000_000.0)
+    return gu.parse_antigravity_usage(_agy_payload(email, frac))
 
 
 def _seed_accounts(*emails: str) -> None:
@@ -437,14 +437,15 @@ def test_list_usage_rejects_returned_usage_for_another_account(block_real_keycha
     store.set_password(aa.STORE_SERVICE, "b@example.com", _blob("b@example.com", "b"))
     _seed_accounts("a@example.com", "b@example.com")
 
-    def wrong_usage(email: str | None) -> str | None:
-        return "c@example.com" if email == "b@example.com" else email
+    def wrong_usage(_email: str | None) -> str | None:
+        return "c@example.com"
 
     rows = aa.list_usage(runner=FakeAgy(store, response_email=wrong_usage))
 
-    assert rows[0].usage is not None and rows[0].usage.email == "a@example.com"
+    assert rows[0].usage is None
+    assert rows[0].error == aa.USAGE_MISMATCH
     assert rows[1].usage is None
-    assert rows[1].error == aa.USAGE_MISMATCH
+    assert rows[1].error == aa.INACTIVE_USAGE_UNAVAILABLE
     assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == live_a
     assert store.get_password(aa.STORE_SERVICE, "b@example.com") == _blob(
         "b@example.com", "b"
@@ -475,13 +476,19 @@ def test_list_usage_uses_refreshed_active_live_for_restore_backup(
 
 
 @pytest.mark.parametrize("budget", [30.0, 54.0])
-def test_list_usage_budget_skips_new_swap_and_restores(block_real_keychain, budget):
+def test_list_usage_budget_limits_only_the_active_query(block_real_keychain, budget):
     store = block_real_keychain
     original_a = _blob("a@example.com", "a-old")
     store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, original_a)
     store.set_password(aa.STORE_SERVICE, "b@example.com", _blob("b@example.com", "b"))
     store.set_password(aa.STORE_SERVICE, "c@example.com", _blob("c@example.com", "c"))
     _seed_accounts("a@example.com", "b@example.com", "c@example.com")
+    aa._write_cached_usage(
+        "b@example.com", _usage_for("b@example.com", _FRACTIONS["b@example.com"])
+    )
+    aa._write_cached_usage(
+        "c@example.com", _usage_for("c@example.com", _FRACTIONS["c@example.com"])
+    )
     clock = [0.0]
     runner = FakeAgy(store, clock=clock, advance=20.0)
 
@@ -492,33 +499,59 @@ def test_list_usage_budget_skips_new_swap_and_restores(block_real_keychain, budg
         clock=lambda: clock[0],
     )
 
-    assert runner.calls == ["a@example.com"]  # no inactive swap was started
-    assert rows[1].error == aa.BUDGET_EXHAUSTED
-    assert rows[2].error == aa.BUDGET_EXHAUSTED
+    assert runner.calls == ["a@example.com"]  # only the active account is queried
+    assert rows[1].usage.buckets[0].remaining_fraction == _FRACTIONS["b@example.com"]
+    assert rows[2].usage.buckets[0].remaining_fraction == _FRACTIONS["c@example.com"]
     assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == original_a
     assert not aa._restore_path().exists()
 
 
-def test_list_usage_external_change_stops_further_swaps(block_real_keychain):
+def test_list_usage_budget_too_small_stops_before_any_read(block_real_keychain):
+    store = block_real_keychain
+    store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com"))
+    _seed_accounts("a@example.com")
+    clock = [0.0]
+    runner = FakeAgy(store)
+
+    with pytest.raises(aa.AntigravityAccountsError, match=aa.BUDGET_EXHAUSTED):
+        aa.list_usage(
+            runner=runner,
+            budget_s=10.0,
+            recovery_margin_s=15.0,
+            clock=lambda: clock[0],
+        )
+
+    assert runner.calls == []
+
+
+def test_list_usage_external_change_invalidates_active_marker(block_real_keychain):
     store = block_real_keychain
     original_a = _blob("a@example.com", "a-old")
-    refreshed_a = _blob("a@example.com", "a-new")
+    switched_b = _blob("b@example.com", "b-live")
     store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, original_a)
+    store.set_password(aa.STORE_SERVICE, "a@example.com", original_a)
     store.set_password(aa.STORE_SERVICE, "b@example.com", _blob("b@example.com", "b"))
     store.set_password(aa.STORE_SERVICE, "c@example.com", _blob("c@example.com", "c"))
     _seed_accounts("a@example.com", "b@example.com", "c@example.com")
+    aa._write_cached_usage(
+        "c@example.com", _usage_for("c@example.com", _FRACTIONS["c@example.com"])
+    )
 
-    def switch_back(email: str | None, st: Any) -> None:
-        if email == "b@example.com":
-            st.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, refreshed_a)
+    def switch_to_b(email: str | None, st: Any) -> None:
+        if email == "a@example.com":
+            st.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, switched_b)
 
-    runner = FakeAgy(store, on_call=switch_back)
+    runner = FakeAgy(store, on_call=switch_to_b)
     rows = aa.list_usage(runner=runner)
 
-    assert runner.calls == ["a@example.com", "b@example.com"]  # c untouched
+    assert runner.calls == ["a@example.com"]  # no inactive account was swapped in
+    assert rows[0].email == "a@example.com" and rows[0].active is False
+    assert rows[0].usage is None
+    assert rows[0].error == aa.INACTIVE_USAGE_UNAVAILABLE
+    assert rows[1].email == "b@example.com" and rows[1].active is True
     assert rows[1].usage is None and rows[1].error == aa.LOGIN_CHANGED
-    assert rows[2].usage is None and rows[2].error == aa.LOGIN_CHANGED
-    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == refreshed_a
+    assert rows[2].usage.buckets[0].remaining_fraction == _FRACTIONS["c@example.com"]
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == switched_b
     assert not aa._restore_path().exists()
 
 
@@ -612,20 +645,27 @@ def test_no_active_plan_uses_normal_snapshot_interval(monkeypatch):
     assert snap.snapshot(["claude"])["results"]["claude"]["schedule"] == {"urgent": False}
 
 
-def test_contended_list_recovers_before_first_read_after_unlock(block_real_keychain):
+def test_pending_restore_blocks_list_without_writing_and_recovers_manually(
+    block_real_keychain,
+):
     original = _blob("a@example.com")
+    switched = _blob("b@example.com")
     runner = FakeAgy(block_real_keychain)
     with aa._lock(1):
         aa._begin_swap(original)
-        aa._write_live(_blob("b@example.com"))
+        aa._write_live(switched)
         with pytest.raises(aa.AntigravityAccountsError, match="in progress"):
             aa.list_usage(runner=runner, lock_timeout=0.01)
         assert runner.calls == []
         assert aa._restore_path().exists()
-    # Model process exit before _end_swap and the next client's first read.
-    rows = aa.list_usage(runner=runner)
-    assert runner.calls == ["a@example.com"]
-    assert len(rows) == 1 and rows[0].active and not rows[0].saved
+    # A read must not clear the marker or touch the shared login.
+    with pytest.raises(aa.AntigravityAccountsError, match="could not be completed"):
+        aa.list_usage(runner=runner)
+    assert runner.calls == []
+    assert aa._read_live() == switched
+    assert aa._restore_path().exists()
+    # An explicit account operation still performs the recovery.
+    assert aa.add_current() == ("a@example.com", True)
     assert aa._read_live() == original
     assert not aa._restore_path().exists()
 
@@ -646,7 +686,7 @@ def test_failed_login_restore_waits_for_next_locked_recovery(block_real_keychain
     assert len(attempts) == 1
     assert aa._restore_path().exists()
     assert block_real_keychain.get_password(aa.STORE_SERVICE, aa.RESTORE_ACCOUNT) == original
-    aa.list_usage(runner=FakeAgy(block_real_keychain))
+    aa.add_current()
     assert aa._read_live() == original
     assert not aa._restore_path().exists()
 
@@ -658,10 +698,13 @@ def test_usage_optional_email_with_verified_keychain(block_real_keychain, report
     aa._write_live(original)
     store.set_password(aa.STORE_SERVICE, "b@example.com", _blob("b@example.com"))
     _seed_accounts("a@example.com", "b@example.com")
+    aa._write_cached_usage("b@example.com", _usage_for("b@example.com"))
     rows = aa.list_usage(runner=FakeAgy(store, response_email=lambda _: reported))
     assert [row.active for row in rows] == [True, False]
     for row in rows:
-        if reported is None:
+        if not row.active:
+            assert row.error is None and row.usage is not None and row.usage.buckets
+        elif reported is None:
             assert row.error is None and row.usage is not None and row.usage.buckets
         else:
             assert row.error == aa.USAGE_MISMATCH and row.usage is None
