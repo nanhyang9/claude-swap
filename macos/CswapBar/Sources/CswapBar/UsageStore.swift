@@ -21,8 +21,31 @@ final class UsageStore: ObservableObject {
     @Published private(set) var chatgpt: ChatGPTUsage?
     @Published private(set) var chatgptError: String?
 
-    @Published private(set) var gemini: GeminiUsage?
+    @Published private(set) var antigravityAccounts: [AntigravityAccount] = []
     @Published private(set) var geminiError: String?
+
+    /// The account agy is signed in to (menu bar items follow it).
+    var gemini: GeminiUsage? {
+        (antigravityAccounts.first { $0.active } ?? antigravityAccounts.first)?.usage
+    }
+
+    /// Antigravity model groups folded in every account card, by group name.
+    @Published private(set) var collapsedAntigravityGroups: [String]
+
+    func isAntigravityGroupCollapsed(_ name: String) -> Bool {
+        collapsedAntigravityGroups.contains(name)
+    }
+
+    func toggleAntigravityGroup(_ name: String) {
+        if let index = collapsedAntigravityGroups.firstIndex(of: name) {
+            collapsedAntigravityGroups.remove(at: index)
+        } else {
+            collapsedAntigravityGroups.append(name)
+        }
+        UserDefaults.standard.set(
+            collapsedAntigravityGroups, forKey: Self.collapsedAntigravityGroupsKey
+        )
+    }
 
     @Published var showChatGPT: Bool {
         didSet {
@@ -82,8 +105,14 @@ final class UsageStore: ObservableObject {
     func popoverOpened() {
         openCount += 1
         clearMessages()
-        refresh()
+        // Right after an Antigravity sign-in was started in Terminal, read the
+        // account list on every open so the new account shows up promptly.
+        let signInPending = antigravitySignInUntil.map { Date() < $0 } ?? false
+        refresh(forceGemini: signInPending)
     }
+
+    /// Until when popover opens re-read Antigravity accounts (set by a sign-in).
+    private var antigravitySignInUntil: Date?
 
     /// Panel card order chosen by dragging: Account.orderKey values, plus
     /// `chatgptSource` / `geminiSource` for those cards. The stored name
@@ -111,12 +140,15 @@ final class UsageStore: ObservableObject {
     enum PanelCard: Identifiable {
         case account(Account)
         case chatgpt
+        case antigravity(AntigravityAccount)
+        /// Shown when the account list is empty: one error/loading card.
         case gemini
 
         var id: String {
             switch self {
             case .account(let account): return account.orderKey
             case .chatgpt: return UsageStore.chatgptSource
+            case .antigravity(let account): return account.id
             case .gemini: return UsageStore.geminiSource
             }
         }
@@ -127,13 +159,23 @@ final class UsageStore: ObservableObject {
     var orderedCards: [PanelCard] {
         var cards = accounts.sorted { $0.number < $1.number }.map(PanelCard.account)
         if showChatGPT { cards.append(.chatgpt) }
-        if showGemini { cards.append(.gemini) }
+        if showGemini {
+            if antigravityAccounts.isEmpty {
+                cards.append(.gemini)
+            } else {
+                cards.append(contentsOf: antigravityAccounts.map(PanelCard.antigravity))
+            }
+        }
         let rank = Dictionary(
             accountOrder.enumerated().map { ($1, $0) },
             uniquingKeysWith: { first, _ in first }
         )
+        func storedRank(_ id: String) -> Int? {
+            rank[id] ?? (id.hasPrefix("antigravity:") ? rank[UsageStore.geminiSource] : nil)
+        }
         return cards.enumerated().sorted { a, b in
-            (rank[a.element.id] ?? Int.max, a.offset) < (rank[b.element.id] ?? Int.max, b.offset)
+            (storedRank(a.element.id) ?? Int.max, a.offset)
+                < (storedRank(b.element.id) ?? Int.max, b.offset)
         }.map(\.element)
     }
 
@@ -188,6 +230,7 @@ final class UsageStore: ObservableObject {
 
     private static let showChatGPTKey = "showChatGPT"
     private static let showGeminiKey = "showGemini"
+    private static let collapsedAntigravityGroupsKey = "antigravityCollapsedGroups"
     private static let menuBarSourcesKey = "menuBarSources"
     private static let menuBarHiddenWindowsKey = "menuBarHiddenWindows"
     private static let menuBarSpacingKey = "menuBarSpacing"
@@ -210,6 +253,8 @@ final class UsageStore: ObservableObject {
         menuBarHiddenWindows = defaults.stringArray(forKey: Self.menuBarHiddenWindowsKey) ?? []
         menuBarSpacing = defaults.object(forKey: Self.menuBarSpacingKey) as? Int ?? 8
         cswapPath = defaults.string(forKey: CswapCLI.pathDefaultsKey) ?? ""
+        collapsedAntigravityGroups =
+            defaults.stringArray(forKey: Self.collapsedAntigravityGroupsKey) ?? []
         refresh()
         timer = Timer.scheduledTimer(withTimeInterval: refreshInterval, repeats: true) { [weak self] _ in
             self?.refresh()
@@ -575,8 +620,8 @@ final class UsageStore: ObservableObject {
             let list = Result(catching: { try CswapCLI.listAccounts() })
             let gpt: Result<ChatGPTUsage, Error>? =
                 wantChatGPT ? Result(catching: { try CswapCLI.chatgptUsage() }) : nil
-            let gem: Result<GeminiUsage, Error>? =
-                wantGemini ? Result(catching: { try CswapCLI.geminiUsage() }) : nil
+            let gem: Result<AntigravityAccountList, Error>? =
+                wantGemini ? Result(catching: { try CswapCLI.antigravityAccounts() }) : nil
             await MainActor.run {
                 self.apply(list: list, chatgpt: gpt, gemini: gem)
             }
@@ -586,7 +631,7 @@ final class UsageStore: ObservableObject {
     private func apply(
         list: Result<AccountList, Error>,
         chatgpt: Result<ChatGPTUsage, Error>?,
-        gemini: Result<GeminiUsage, Error>?
+        gemini: Result<AntigravityAccountList, Error>?
     ) {
         switch list {
         case .success(let result):
@@ -611,11 +656,11 @@ final class UsageStore: ObservableObject {
         if let gemini {
             lastGeminiFetch = Date()
             switch gemini {
-            case .success(let usage):
-                self.gemini = usage
+            case .success(let list):
+                antigravityAccounts = list.accounts
                 geminiError = nil
             case .failure(let error):
-                self.gemini = nil
+                antigravityAccounts = []
                 geminiError = error.localizedDescription
             }
         }
@@ -650,10 +695,27 @@ final class UsageStore: ObservableObject {
         }
     }
 
+    func removeAntigravityAccount(_ email: String) {
+        perform("Removing \(email)…", success: "Removed \(email).", forceGemini: true) {
+            try CswapCLI.removeAntigravityAccount(email)
+        }
+    }
+
     func addCurrentLogin(completion: @escaping (Bool) -> Void) {
         perform("Adding the current Claude Code login…", success: "Account saved.",
                 completion: completion) {
             try CswapCLI.addCurrentLogin()
+        }
+    }
+
+    func signInAntigravityInTerminal() {
+        clearMessages()
+        do {
+            try CswapCLI.openAntigravityLoginInTerminal()
+            antigravitySignInUntil = Date().addingTimeInterval(600)
+            noticeMessage = "Finish signing in in the Terminal window. The Antigravity account appears here when it's done."
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -675,6 +737,7 @@ final class UsageStore: ObservableObject {
         _ message: String,
         success: String? = nil,
         completion: ((Bool) -> Void)? = nil,
+        forceGemini: Bool = false,
         _ action: @escaping () throws -> Void
     ) {
         guard busyMessage == nil else { return }
@@ -692,7 +755,7 @@ final class UsageStore: ObservableObject {
                     self.errorMessage = error.localizedDescription
                     completion?(false)
                 }
-                self.refresh()
+                self.refresh(forceGemini: forceGemini)
             }
         }
     }

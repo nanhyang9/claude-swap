@@ -1,7 +1,7 @@
 import Foundation
 
-// Decodable mirrors of `cswap list --json` (schema v1), `cswap chatgpt --json`
-// and `cswap gemini --json`.
+// Decodable mirrors of `cswap list --json` (schema v1), `cswap chatgpt --json`,
+// `cswap gemini --json` and `cswap antigravity list --json`.
 // Every field the app does not strictly need is optional, so additive schema
 // changes on the Python side never break decoding.
 
@@ -205,6 +205,21 @@ struct GeminiUsage: Decodable, Hashable {
     var tightestPct: Double? {
         buckets.map(\.usedPercent).max()
     }
+}
+
+struct AntigravityAccount: Decodable, Hashable, Identifiable {
+    let email: String?
+    let active: Bool
+    let saved: Bool
+    let usage: GeminiUsage?
+    let error: String?
+
+    /// Panel card id; the legacy single-account entry (no email) keeps the old id.
+    var id: String { email.map { "antigravity:\($0)" } ?? "gemini" }
+}
+
+struct AntigravityAccountList: Decodable {
+    let accounts: [AntigravityAccount]
 }
 
 enum ISODate {

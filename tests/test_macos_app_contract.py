@@ -218,6 +218,60 @@ def test_antigravity_json_matches_swift_gemini_usage():
     assert out["buckets"][2]["resetsAt"] is None
 
 
+def test_antigravity_list_json_matches_swift_antigravity_account():
+    from claude_swap import antigravity_accounts as aa
+
+    payload = {
+        "status": "SUCCESS",
+        "command": {
+            "name": "usage",
+            "data": {
+                "email": "a@example.com",
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "buckets": [
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.5,
+                                "reset_time": "2026-12-08T03:00:00Z",
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+    }
+    rows = [
+        aa.AccountRow(
+            email="a@example.com",
+            active=True,
+            saved=True,
+            usage=gu.parse_antigravity_usage(payload, now=1_000.5),
+            error=None,
+        ),
+        aa.AccountRow(
+            email=None,
+            active=False,
+            saved=False,
+            usage=None,
+            error="The saved Antigravity login is missing. Add the account again.",
+        ),
+    ]
+    out = json.loads(json.dumps({"accounts": [row.to_json() for row in rows]}))
+    for row in out["accounts"]:
+        assert row["email"] is None or isinstance(row["email"], str)
+        assert isinstance(row["active"], bool)
+        assert isinstance(row["saved"], bool)
+        assert row["error"] is None or isinstance(row["error"], str)
+        usage = row["usage"]
+        if usage is None:
+            continue
+        assert isinstance(usage, dict)
+        assert isinstance(usage["buckets"], list)
+
+
 def test_error_envelope_matches_swift_cli_error_envelope():
     env = error_envelope(ClaudeSwitchError("boom"))
     assert isinstance(env["error"]["message"], str)

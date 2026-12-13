@@ -102,8 +102,15 @@ enum CswapCLI {
         try decode(ChatGPTUsage.self, from: runCswap(["chatgpt", "--json"], timeout: 30))
     }
 
-    static func geminiUsage() throws -> GeminiUsage {
-        try decode(GeminiUsage.self, from: runCswap(["gemini", "--json"], timeout: 30))
+    static func antigravityAccounts() throws -> AntigravityAccountList {
+        try decode(
+            AntigravityAccountList.self,
+            from: runCswap(["antigravity", "list", "--json"], timeout: 120)
+        )
+    }
+
+    static func removeAntigravityAccount(_ email: String) throws {
+        _ = try checked(runCswap(["antigravity", "remove", email, "--json"], timeout: 60))
     }
 
     static func switchTo(_ number: Int) throws {
@@ -167,6 +174,47 @@ enum CswapCLI {
         printf 'You can close this window.'
         read -r _
         """
+        try openTerminalScript(script)
+    }
+
+    /// Open Terminal to add an Antigravity account. `cswap antigravity login`
+    /// saves the current login, runs the browser sign-in, saves the new
+    /// account and restores the original one.
+    static func openAntigravityLoginInTerminal() throws {
+        guard let cswap = locate() else { throw Failure.notFound }
+        let command: [String]
+        if cswap.isBundled, let launcher = bundledLauncher {
+            command = [launcher]
+        } else {
+            command = [cswap.executable] + cswap.leadingArguments
+        }
+        let cswapLine = command.map(shellQuote).joined(separator: " ")
+        let script = """
+        #!/bin/sh
+        rm -f "$0"
+        clear
+        cswap() { \(cswapLine) "$@"; }
+        if ! command -v agy >/dev/null 2>&1; then
+          echo "Antigravity CLI (agy) was not found in this Terminal."
+          echo "Install Antigravity (https://antigravity.google), then try again."
+        else
+          echo "Opening the Antigravity sign-in page in your browser..."
+          echo
+          if cswap antigravity login; then
+            :
+          else
+            echo "Sign-in did not finish, so nothing was added."
+          fi
+        fi
+        echo
+        printf 'You can close this window.'
+        read -r _
+        """
+        try openTerminalScript(script)
+    }
+
+    /// Writes a throwaway `.command` script and opens it in Terminal.
+    private static func openTerminalScript(_ script: String) throws {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("claude-swap-\(UUID().uuidString).command")
         try script.write(to: url, atomically: true, encoding: .utf8)

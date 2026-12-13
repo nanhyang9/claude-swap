@@ -802,6 +802,9 @@ def _chatgpt_command(argv: list[str]) -> None:
 
 def _gemini_command(argv: list[str]) -> None:
     """Handle `cswap antigravity|agy|gemini [--json]`: show Antigravity quota."""
+    if argv and argv[0] in ("list", "add", "login", "remove"):
+        _antigravity_accounts_command(argv[0], argv[1:])
+        return
     parser = argparse.ArgumentParser(
         prog=f"{_prog_name()} antigravity",
         description=(
@@ -852,6 +855,117 @@ def _gemini_command(argv: list[str]) -> None:
     print(f"{bolded(heading)}{who}{plan}")
     for line in format_usage_lines(usage):
         print(f"  {line}")
+
+
+def _antigravity_accounts_command(sub: str, argv: list[str]) -> None:
+    """Handle `cswap antigravity list|add|login|remove`."""
+    from claude_swap import antigravity_accounts
+    from claude_swap import gemini_usage
+
+    parser = argparse.ArgumentParser(prog=f"{_prog_name()} antigravity {sub}")
+
+    if sub == "list":
+        parser.add_argument("--json", action="store_true", help="Emit JSON")
+        parser.add_argument(
+            "--agy-path",
+            metavar="PATH",
+            help="Path to the Antigravity CLI (`agy`) executable",
+        )
+        args = parser.parse_args(argv)
+        try:
+            rows = antigravity_accounts.list_usage(agy_path=args.agy_path)
+        except ClaudeSwitchError as e:
+            if args.json:
+                print(json.dumps(error_envelope(e), indent=2))
+            else:
+                error(f"Error: {e}")
+            sys.exit(1)
+        except KeyboardInterrupt:
+            print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+            sys.exit(130)
+
+        if args.json:
+            print(
+                json.dumps(
+                    {"accounts": [row.to_json() for row in rows]}, indent=2
+                )
+            )
+            return
+        for row in rows:
+            line = f"{bolded('Antigravity')} {row.email or ''}".rstrip()
+            if row.active:
+                line += muted(" [active]")
+            if not row.saved:
+                line += muted(" [not saved]")
+            print(line)
+            if row.usage is not None:
+                for usage_line in gemini_usage.format_usage_lines(row.usage):
+                    print(f"  {usage_line}")
+            if row.error:
+                print(f"  {row.error}")
+        return
+
+    if sub == "add":
+        parser.add_argument("--json", action="store_true", help="Emit JSON")
+        args = parser.parse_args(argv)
+        try:
+            email, created = antigravity_accounts.add_current()
+        except ClaudeSwitchError as e:
+            if args.json:
+                print(json.dumps(error_envelope(e), indent=2))
+            else:
+                error(f"Error: {e}")
+            sys.exit(1)
+        except KeyboardInterrupt:
+            print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+            sys.exit(130)
+
+        if args.json:
+            print(json.dumps({"email": email, "created": created}, indent=2))
+            return
+        if created:
+            print(f"Added Antigravity account {email}.")
+        else:
+            print(f"Updated saved Antigravity login for {email}.")
+        return
+
+    if sub == "login":
+        parser.parse_args(argv)
+        try:
+            email, created = antigravity_accounts.login(out=print)
+        except ClaudeSwitchError as e:
+            error(f"Error: {e}")
+            sys.exit(1)
+        except KeyboardInterrupt:
+            print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+            sys.exit(130)
+
+        if created:
+            print(f"Added Antigravity account {email}.")
+        else:
+            print(f"Updated saved Antigravity login for {email}.")
+        return
+
+    # sub == "remove"
+    parser.add_argument("email", metavar="EMAIL")
+    parser.add_argument("--json", action="store_true", help="Emit JSON")
+    args = parser.parse_args(argv)
+    try:
+        removed = antigravity_accounts.remove(args.email)
+    except ClaudeSwitchError as e:
+        if args.json:
+            print(json.dumps(error_envelope(e), indent=2))
+        else:
+            error(f"Error: {e}")
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
+        sys.exit(130)
+
+    if args.json:
+        print(json.dumps({"email": removed, "removed": True}, indent=2))
+        return
+    print(f"Removed Antigravity account {removed}.")
 
 
 def _threshold_command(argv: list[str]) -> None:
@@ -1510,6 +1624,8 @@ Commands:
   %(prog)s setup-token [--new]        add via `claude setup-token` (new or existing)
   %(prog)s chatgpt                    show ChatGPT (Codex) plan usage
   %(prog)s antigravity                show Antigravity (Gemini) plan quota
+  %(prog)s antigravity list           show every saved Antigravity account's quota
+  %(prog)s antigravity login          sign in to another Antigravity account and save it
   %(prog)s remove <num|email>         remove an account
   %(prog)s disable <num|email>        hold an account out of auto-rotation
   %(prog)s enable <num|email>         return a disabled account to rotation
