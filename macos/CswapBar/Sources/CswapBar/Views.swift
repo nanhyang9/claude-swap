@@ -22,7 +22,6 @@ enum Panel: Equatable {
 
 struct ContentView: View {
     @EnvironmentObject private var store: UsageStore
-    @State private var expandedOverride: [Int: Bool] = [:]
     @State private var panel: Panel = .usage
     /// Id of the card being dragged, while a drag is in progress.
     @State private var draggingKey: String?
@@ -258,11 +257,12 @@ struct ContentView: View {
         }
     }
 
-    /// The active account starts expanded, the others collapsed; a click flips it.
+    /// The active account starts expanded, the others collapsed; a click flips
+    /// it in the store so rebuilding the popover keeps the choice.
     private func binding(for account: Account) -> Binding<Bool> {
         Binding(
-            get: { expandedOverride[account.number] ?? account.active },
-            set: { expandedOverride[account.number] = $0 }
+            get: { store.isAccountExpanded(account) },
+            set: { store.setAccountExpanded(account, $0) }
         )
     }
 }

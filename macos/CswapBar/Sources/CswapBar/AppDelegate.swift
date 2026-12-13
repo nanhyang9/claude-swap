@@ -8,11 +8,24 @@ import SwiftUI
 /// stays attached under the menu bar item when its content grows or shrinks
 /// (the MenuBarExtra window drifted down and left a see-through strip), and
 /// it closes when another app is clicked instead of turning translucent.
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let store = UsageStore()
     private var statusItem: NSStatusItem?
     private let popover = NSPopover()
     private var storeObserver: AnyCancellable?
+
+    /// Rebuilt on every open and released on close, so no hosting view keeps
+    /// laying out while the panel is hidden.
+    private lazy var lifecycle = PopoverLifecycle<NSViewController>(
+        makeContent: { [unowned self] in
+            let hosting = NSHostingController(
+                rootView: ContentView().environmentObject(self.store)
+            )
+            // Let the popover follow the SwiftUI content's size as it changes.
+            hosting.sizingOptions = [.preferredContentSize]
+            return hosting
+        }
+    )
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -23,12 +36,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         statusItem = item
 
-        let hosting = NSHostingController(rootView: ContentView().environmentObject(store))
-        // Let the popover follow the SwiftUI content's size as it changes.
-        hosting.sizingOptions = [.preferredContentSize]
-        popover.contentViewController = hosting
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
 
         updateStatusButton()
         storeObserver = store.objectWillChange.sink { [weak self] _ in
@@ -93,14 +103,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc func togglePopover(_ sender: Any?) {
+        // A close is still animating: reopen as soon as it finishes instead
+        // of attaching content that the pending close would release.
+        if lifecycle.isClosing {
+            lifecycle.requestReopen()
+            return
+        }
         if popover.isShown {
             popover.performClose(sender)
             return
         }
-        guard let button = statusItem?.button else { return }
+        guard lifecycle.open() else { return }
+        showPopover()
+    }
+
+    private func showPopover() {
+        guard let button = statusItem?.button,
+              let content = lifecycle.content else { return }
+        if popover.contentViewController !== content {
+            popover.contentViewController = content
+        }
         store.popoverOpened()
         NSApplication.shared.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
+    }
+
+    // MARK: - NSPopoverDelegate
+
+    func popoverWillClose(_ notification: Notification) {
+        lifecycle.willClose()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        popover.contentViewController = nil
+        guard lifecycle.didClose() else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.popover.isShown else { return }
+            guard self.lifecycle.open() else { return }
+            self.showPopover()
+        }
+    }
+}
+
+/// Creates a popover's content on open and releases it on close.
+///
+/// Closing and reopening can overlap (external click, menu bar re-click, a
+/// quick second click); the pending close owns the old content and the new
+/// open starts from a fresh instance instead of reusing a half-closed view.
+final class PopoverLifecycle<Content: AnyObject> {
+    private let makeContent: () -> Content
+    private let discardContent: (Content) -> Void
+    private(set) var content: Content?
+    private(set) var isClosing = false
+    private var reopenAfterClose = false
+    private(set) var creations = 0
+    private(set) var discards = 0
+
+    init(
+        makeContent: @escaping () -> Content,
+        discardContent: @escaping (Content) -> Void = { _ in }
+    ) {
+        self.makeContent = makeContent
+        self.discardContent = discardContent
+    }
+
+    var isAttached: Bool { content != nil }
+
+    /// Attaches content unless a close is still running.
+    @discardableResult
+    func open() -> Bool {
+        guard !isClosing else { return false }
+        if content == nil {
+            content = makeContent()
+            creations += 1
+        }
+        return true
+    }
+
+    /// A click during the close animation asks for a fresh open afterwards.
+    func requestReopen() {
+        guard isClosing else { return }
+        reopenAfterClose = true
+    }
+
+    func willClose() {
+        isClosing = true
+    }
+
+    /// Drops the closed content and reports whether to reopen immediately.
+    @discardableResult
+    func didClose() -> Bool {
+        isClosing = false
+        if let content {
+            self.content = nil
+            discardContent(content)
+            discards += 1
+        }
+        let reopen = reopenAfterClose
+        reopenAfterClose = false
+        return reopen
     }
 }

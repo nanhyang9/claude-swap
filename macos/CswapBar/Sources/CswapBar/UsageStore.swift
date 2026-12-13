@@ -1,6 +1,20 @@
 import Foundation
 import ServiceManagement
 
+/// Account card expansion overrides that must survive popover content
+/// recreation. The active account stays expanded by default.
+struct AccountExpansionState {
+    private var overrides: [String: Bool] = [:]
+
+    func isExpanded(_ key: String, active: Bool) -> Bool {
+        overrides[key] ?? active
+    }
+
+    mutating func setExpanded(_ key: String, _ expanded: Bool) {
+        overrides[key] = expanded
+    }
+}
+
 /// Holds what the popover shows and refreshes it from cswap in the background.
 ///
 /// `PollScheduler` owns every automatic deadline (Claude 180s, ChatGPT 300s,
@@ -102,6 +116,17 @@ final class UsageStore: ObservableObject {
 
     /// Bumped every time the popover opens (the view resets to the overview).
     @Published private(set) var openCount = 0
+
+    /// Card expansion choices that outlive the popover's hosting view.
+    @Published private var accountExpansion = AccountExpansionState()
+
+    func isAccountExpanded(_ account: Account) -> Bool {
+        accountExpansion.isExpanded(account.orderKey, active: account.active)
+    }
+
+    func setAccountExpanded(_ account: Account, _ expanded: Bool) {
+        accountExpansion.setExpanded(account.orderKey, expanded)
+    }
 
     func popoverOpened() {
         openCount += 1
