@@ -622,6 +622,21 @@ final class UsageStore: ObservableObject {
         scheduler.request(providers, force: force)
     }
 
+    /// Screen lock/sleep signals from `ActivityMonitor`. Automatic polls stay
+    /// cancelled while any reason remains; a fetch already running finishes.
+    func blockPolling(_ reason: PollBlockReason) {
+        scheduler.block(reason)
+    }
+
+    func unblockPolling(_ reason: PollBlockReason) {
+        scheduler.unblock(reason)
+    }
+
+    /// Cancels the timer and stops scheduling at app termination.
+    func shutdownPolling() {
+        scheduler.shutdown()
+    }
+
     private enum ProviderPayload {
         case claude(AccountList)
         case chatgpt(ChatGPTUsage)

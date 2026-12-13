@@ -37,6 +37,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Lock and sleep
+
+    private lazy var activityMonitor = ActivityMonitor(
+        onBlock: { [weak self] reason in self?.store.blockPolling(reason) },
+        onUnblock: { [weak self] reason in self?.store.unblockPolling(reason) }
+    )
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        activityMonitor.start()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        activityMonitor.stop()
+        store.shutdownPolling()
+    }
+
     /// The menu bar shows each selected service's vector icon followed by its
     /// usage percentages as a single template image (native Light/Dark tinting),
     /// or the Claude icon alone until a reading arrives.

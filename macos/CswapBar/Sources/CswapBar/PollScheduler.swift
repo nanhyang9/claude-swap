@@ -13,6 +13,8 @@ enum Provider: String, CaseIterable, Codable, Hashable {
 /// While any reason remains, automatic fetches are cancelled and deferred.
 enum PollBlockReason: String, CaseIterable, Hashable {
     case screenLocked
+    /// The display sleeps independently of the login lock.
+    case screenAsleep
     case systemAsleep
     case sessionInactive
 }
@@ -160,6 +162,7 @@ final class PollScheduler {
     /// Automatic requests only fetch providers already due; the user's forced
     /// requests skip the wait but still merge behind an in-flight batch.
     func request(_ providers: Set<Provider>, force: Bool) {
+        guard !stopped else { return }
         let wanted = providers.intersection(enabled)
         guard !wanted.isEmpty else { return }
 
@@ -317,6 +320,7 @@ final class PollScheduler {
     // MARK: - Timer
 
     private func startBatch(_ providers: [Provider]) {
+        guard !stopped else { return }
         let allowed = providers.filter { enabled.contains($0) }
         guard !allowed.isEmpty, changesInFlight == 0 else {
             advance()
