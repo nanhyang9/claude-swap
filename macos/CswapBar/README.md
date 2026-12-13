@@ -111,7 +111,7 @@ and API keys can still be added from the command line with
 ## Background refresh
 
 The app normally checks Claude every 3 minutes, ChatGPT every 5 minutes
-and the active Antigravity login every 10 minutes. Claude can
+and Antigravity accounts every 10 minutes. Claude can
 request 1-minute checks during urgent periods. Rate limits take priority.
 Older external CLIs without schedule data retain 1-minute Claude checks.
 Services due together share a single `cswap snapshot --json --providers
@@ -132,10 +132,17 @@ Use `cswap antigravity add` to save the current login or
 Removing an account removes only the saved copy. Collapsing a model group
 applies across cards and persists across launches.
 
-A refresh queries only the active login. Saved inactive accounts show the
-last successful reading for up to six hours, with its original timestamp.
-Switch to an account to refresh its quota. Removing it clears its cached
-reading. A pending recovery blocks background reads and switching.
+A refresh uses the normal agy session for the active login. For each saved
+unified login, Claude Swap runs the official agy CLI in a temporary HOME
+with a private Keychain. It verifies the Keychain paths before loading the
+account and removes the temporary environment after the request. When the
+session is near expiry, agy can renew it. Claude Swap checks the account
+identity and the original saved login before saving the renewal.
+
+If independent lookup fails or the account uses an older login format,
+the card can show a cached reading for up to six hours with its original
+timestamp. The CLI marks it as `cached: true` in JSON. Removing a saved
+account clears that reading. Pending recovery blocks reads and switching.
 
 ### Sync Antigravity with Orca
 

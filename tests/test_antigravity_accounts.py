@@ -7,6 +7,7 @@ import base64
 import json
 import sys
 import time
+import types
 from pathlib import Path
 from typing import Any, Callable
 
@@ -73,6 +74,40 @@ def _seed_accounts(*emails: str) -> None:
     aa._save_accounts(
         [{"email": email, "addedAt": "2024-01-01T00:00:00+00:00"} for email in emails]
     )
+
+
+def _isolation_blob(email: str, token: str = "t", *, access: str = "access") -> str:
+    payload = {
+        "token": {"refresh_token": token, "access_token": access},
+        "auth_method": "consumer",
+        "id_token_email": email,
+        "unified": True,
+    }
+    encoded = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+    return aa.BLOB_PREFIX + encoded
+
+
+def _install_isolation(monkeypatch, handler):
+    """Replace the isolation module so no real Keychain/HOME/process is used."""
+    calls: list[dict[str, Any]] = []
+    module = types.ModuleType("claude_swap.antigravity_isolation")
+
+    def fetch(
+        email: str, blob: str, *, agy_path: Any = None, timeout_s: float = 20.0
+    ):
+        calls.append(
+            {
+                "email": email,
+                "blob": blob,
+                "agy_path": agy_path,
+                "timeout_s": timeout_s,
+            }
+        )
+        return handler(email, blob, timeout_s)
+
+    module.fetch = fetch
+    monkeypatch.setitem(sys.modules, "claude_swap.antigravity_isolation", module)
+    return calls
 
 
 class _Proc:
@@ -487,6 +522,156 @@ def test_repeated_active_refreshes_never_write_the_shared_login(
     )
     assert store.get_password(aa.STORE_SERVICE, aa.RESTORE_ACCOUNT) is None
     assert not aa._restore_path().exists()
+
+
+# ---------------------------------------------------------------- inactive isolation fetch
+
+
+def test_inactive_isolation_fetch_returns_fresh_usage_and_updates_cache(
+    block_real_keychain, monkeypatch
+):
+    store = block_real_keychain
+    original_a = _blob("a@example.com", "a-live")
+    saved_b = _isolation_blob("b@example.com", "b-old")
+    store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, original_a)
+    store.set_password(aa.STORE_SERVICE, "b@example.com", saved_b)
+    _seed_accounts("a@example.com", "b@example.com")
+    aa._write_cached_usage("b@example.com", _usage_for("b@example.com", 0.1))
+
+    fresh = _usage_for("b@example.com", 0.6)
+    calls = _install_isolation(monkeypatch, lambda email, blob, timeout_s: fresh)
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    b_row = rows[1]
+    assert b_row.email == "b@example.com"
+    assert b_row.active is False
+    assert b_row.cached is False
+    assert b_row.error is None
+    assert b_row.usage is not None
+    assert b_row.usage.buckets[0].remaining_fraction == 0.6
+    assert b_row.to_json()["cached"] is False
+    assert rows[0].cached is False
+    assert len(calls) == 1
+    assert calls[0]["email"] == "b@example.com"
+    assert calls[0]["blob"] == saved_b
+    assert calls[0]["agy_path"] is None
+    cached = aa._cached_usage("b@example.com")
+    assert cached is not None
+    assert cached.buckets[0].remaining_fraction == 0.6
+    # The isolated read never rewrites the saved or shared login.
+    assert store.get_password(aa.STORE_SERVICE, "b@example.com") == saved_b
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == original_a
+    assert not aa._restore_path().exists()
+
+
+def test_inactive_isolation_failure_falls_back_to_six_hour_cache(
+    block_real_keychain, monkeypatch
+):
+    store = block_real_keychain
+    saved_b = _isolation_blob("b@example.com")
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-live")
+    )
+    store.set_password(aa.STORE_SERVICE, "b@example.com", saved_b)
+    _seed_accounts("a@example.com", "b@example.com")
+    aa._write_cached_usage("b@example.com", _usage_for("b@example.com", 0.4))
+    secret = "raw stderr: token=abc"
+
+    def fail(email, blob, timeout_s):
+        raise gu.GeminiUsageError(secret)
+
+    _install_isolation(monkeypatch, fail)
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    b_row = rows[1]
+    assert b_row.cached is True
+    assert b_row.to_json()["cached"] is True
+    assert b_row.usage is not None
+    assert b_row.usage.buckets[0].remaining_fraction == 0.4
+    assert b_row.error == aa.USAGE_UNREADABLE
+    assert secret not in json.dumps(b_row.to_json())
+    assert store.get_password(aa.STORE_SERVICE, "b@example.com") == saved_b
+
+
+def test_inactive_isolation_failure_without_cache_reports_safe_error(
+    block_real_keychain, monkeypatch
+):
+    store = block_real_keychain
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-live")
+    )
+    store.set_password(
+        aa.STORE_SERVICE, "b@example.com", _isolation_blob("b@example.com")
+    )
+    _seed_accounts("a@example.com", "b@example.com")
+    secret = "timed out after 20s: token=abc"
+
+    def fail(email, blob, timeout_s):
+        raise gu.GeminiUsageError(secret)
+
+    _install_isolation(monkeypatch, fail)
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    b_row = rows[1]
+    assert b_row.cached is False
+    assert b_row.usage is None
+    assert b_row.error == aa.USAGE_TIMED_OUT
+    assert secret not in json.dumps(b_row.to_json())
+
+
+def test_inactive_isolation_rejects_usage_for_a_different_account(
+    block_real_keychain, monkeypatch
+):
+    store = block_real_keychain
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-live")
+    )
+    store.set_password(
+        aa.STORE_SERVICE, "b@example.com", _isolation_blob("b@example.com")
+    )
+    _seed_accounts("a@example.com", "b@example.com")
+    _install_isolation(
+        monkeypatch, lambda email, blob, timeout_s: _usage_for("c@example.com", 0.9)
+    )
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    b_row = rows[1]
+    assert b_row.cached is False
+    assert b_row.usage is None
+    assert b_row.error == aa.USAGE_MISMATCH
+
+
+def test_inactive_login_without_access_token_skips_isolation_fetch(
+    block_real_keychain, monkeypatch
+):
+    store = block_real_keychain
+    store.set_password(
+        aa.AGY_SERVICE, aa.AGY_ACCOUNT, _blob("a@example.com", "a-live")
+    )
+    store.set_password(
+        aa.STORE_SERVICE,
+        "b@example.com",
+        json.dumps({"id_token_email": "b@example.com", "unified": True}),
+    )
+    _seed_accounts("a@example.com", "b@example.com")
+    aa._write_cached_usage("b@example.com", _usage_for("b@example.com", 0.5))
+    calls = _install_isolation(
+        monkeypatch,
+        lambda email, blob, timeout_s: (_ for _ in ()).throw(AssertionError("called")),
+    )
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    assert calls == []
+    b_row = rows[1]
+    assert b_row.cached is True
+    assert b_row.error is None
+    assert b_row.usage is not None
+    assert b_row.usage.buckets[0].remaining_fraction == 0.5
 
 
 # ---------------------------------------------------------------- crash recovery

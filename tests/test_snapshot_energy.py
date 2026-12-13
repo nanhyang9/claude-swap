@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import json
 import sys
+import types
 from pathlib import Path
 from typing import Any, Callable
 
@@ -82,6 +83,40 @@ def _seed_accounts(*emails: str) -> None:
     aa._save_accounts(
         [{"email": email, "addedAt": "2024-01-01T00:00:00+00:00"} for email in emails]
     )
+
+
+def _isolation_blob(email: str, token: str = "t", *, access: str = "access") -> str:
+    payload = {
+        "token": {"refresh_token": token, "access_token": access},
+        "auth_method": "consumer",
+        "id_token_email": email,
+        "unified": True,
+    }
+    encoded = base64.b64encode(json.dumps(payload).encode("utf-8")).decode("ascii")
+    return aa.BLOB_PREFIX + encoded
+
+
+def _install_isolation(monkeypatch, handler):
+    """Install a fake isolation module so no real HOME/Keychain/process runs."""
+    calls: list[dict[str, Any]] = []
+    module = types.ModuleType("claude_swap.antigravity_isolation")
+
+    def fetch(
+        email: str, blob: str, *, agy_path: Any = None, timeout_s: float = 20.0
+    ):
+        calls.append(
+            {
+                "email": email,
+                "blob": blob,
+                "agy_path": agy_path,
+                "timeout_s": timeout_s,
+            }
+        )
+        return handler(email, blob, timeout_s)
+
+    module.fetch = fetch
+    monkeypatch.setitem(sys.modules, "claude_swap.antigravity_isolation", module)
+    return calls
 
 
 class _Proc:
@@ -522,6 +557,81 @@ def test_list_usage_budget_too_small_stops_before_any_read(block_real_keychain):
         )
 
     assert runner.calls == []
+
+
+def test_list_usage_inactive_fetch_respects_remaining_budget_after_margin(
+    block_real_keychain, monkeypatch
+):
+    store = block_real_keychain
+    original_a = _blob("a@example.com", "a-live")
+    store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, original_a)
+    for email in ("b@example.com", "c@example.com"):
+        store.set_password(
+            aa.STORE_SERVICE, email, _isolation_blob(email, f"{email}-token")
+        )
+    _seed_accounts("a@example.com", "b@example.com", "c@example.com")
+    aa._write_cached_usage("c@example.com", _usage_for("c@example.com", 0.3))
+
+    clock = [0.0]
+
+    def fetch(email, blob, timeout_s):
+        clock[0] += 20.0
+        return _usage_for(email, 0.6)
+
+    calls = _install_isolation(monkeypatch, fetch)
+
+    rows = aa.list_usage(
+        runner=FakeAgy(store, clock=clock, advance=20.0),
+        budget_s=50.0,
+        recovery_margin_s=15.0,
+        clock=lambda: clock[0],
+    )
+
+    # The active read used 20s, leaving 30s. b got 15s (30 minus the 15s
+    # recovery margin); after b's 20s only 10s were left, below the margin,
+    # so c was never fetched.
+    assert [call["email"] for call in calls] == ["b@example.com"]
+    assert calls[0]["timeout_s"] == 15.0
+    assert calls[0]["agy_path"] is None
+    assert rows[1].cached is False
+    assert rows[1].error is None
+    assert rows[1].usage.buckets[0].remaining_fraction == 0.6
+    assert rows[2].cached is True
+    assert rows[2].usage.buckets[0].remaining_fraction == 0.3
+    assert rows[2].error == aa.BUDGET_EXHAUSTED
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == original_a
+    assert not aa._restore_path().exists()
+
+
+def test_list_usage_inactive_fetch_stops_after_shared_login_change(
+    block_real_keychain, monkeypatch
+):
+    store = block_real_keychain
+    original_a = _blob("a@example.com", "a-live")
+    store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, original_a)
+    for email in ("b@example.com", "c@example.com"):
+        store.set_password(aa.STORE_SERVICE, email, _isolation_blob(email))
+    _seed_accounts("a@example.com", "b@example.com", "c@example.com")
+    aa._write_cached_usage("c@example.com", _usage_for("c@example.com", 0.3))
+    switched = _blob("c@example.com", "c-live")
+
+    def fetch(email, blob, timeout_s):
+        if email == "b@example.com":
+            store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, switched)
+        return _usage_for(email, 0.5)
+
+    calls = _install_isolation(monkeypatch, fetch)
+
+    rows = aa.list_usage(runner=FakeAgy(store))
+
+    assert [call["email"] for call in calls] == ["b@example.com"]
+    assert not rows[0].active and rows[0].error == aa.LOGIN_CHANGED
+    assert rows[1].usage.buckets[0].remaining_fraction == 0.5
+    assert rows[2].cached is True
+    assert rows[2].usage.buckets[0].remaining_fraction == 0.3
+    assert rows[2].error == aa.LOGIN_CHANGED
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == switched
+    assert not aa._restore_path().exists()
 
 
 def test_list_usage_external_change_invalidates_active_marker(block_real_keychain):

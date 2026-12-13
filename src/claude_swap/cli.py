@@ -931,6 +931,8 @@ def _antigravity_accounts_command(sub: str, argv: list[str]) -> None:
             line = f"{bolded('Antigravity')} {row.email or ''}".rstrip()
             if row.active:
                 line += muted(" [active]")
+            if row.cached:
+                line += muted(" [cached]")
             if not row.saved:
                 line += muted(" [not saved]")
             print(line)

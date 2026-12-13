@@ -6,11 +6,12 @@ precedence over the legacy login when both exist. This module keeps a copy of ea
 login blob under its own Keychain item (service ``claude-swap-antigravity``,
 account = email address) and lists usage per account.
 
-Only the account ``agy`` is currently signed in to is queried. Inactive saved
-accounts never have their login put into ``agy``'s Keychain item: their quota
-is read from a small local cache of the last successful active read, so a
-usage refresh cannot change (or race with) the shared login. The saved login
-blob is still read to verify that the cached row belongs to the account.
+The active account uses the ordinary ``agy`` environment.
+An inactive saved account with a unified login that still carries an access
+token is read through an isolated HOME and private Keychain copy, so its
+refresh never touches the shared ``agy`` login. Everything else is served from
+a small local cache of the last successful read. The saved login blob is still
+read to verify that a row belongs to the account.
 """
 
 from __future__ import annotations
@@ -280,6 +281,18 @@ def blob_email(blob: str | None) -> str | None:
     return email or None
 
 
+def _isolation_eligible(blob: str | None) -> bool:
+    """Only unified agy logins support the isolated CLI environment."""
+    data = _payload(blob)
+    if data.get("unified") is not True:
+        return False
+    token = data.get("token")
+    if not isinstance(token, dict):
+        return False
+    access = token.get("access_token")
+    return isinstance(access, str) and bool(access.strip())
+
+
 def supported() -> bool:
     """Antigravity account storage is a macOS-only feature."""
     return sys.platform == "darwin"
@@ -414,6 +427,13 @@ def _same_email(left: str | None, right: str | None) -> bool:
         and right is not None
         and left.strip().lower() == right.strip().lower()
     )
+
+
+def _same_live(left: str | None, right: str | None) -> bool:
+    """Whether two live blobs name the same signed-in account (None-safe)."""
+    if left is None or right is None:
+        return left is right
+    return _same_email(blob_email(left), blob_email(right))
 
 
 def _usage_mismatch(usage: gemini_usage.GeminiUsage | None, expected: str) -> bool:
@@ -561,6 +581,7 @@ class AccountRow:
     saved: bool
     usage: gemini_usage.GeminiUsage | None
     error: str | None
+    cached: bool = False
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -569,6 +590,7 @@ class AccountRow:
             "saved": self.saved,
             "usage": self.usage.to_json() if self.usage is not None else None,
             "error": self.error,
+            "cached": self.cached,
         }
 
 
@@ -607,11 +629,10 @@ def list_usage(
 ) -> list[AccountRow]:
     """Return one :class:`AccountRow` per saved account plus the live one.
 
-    Only the live account is queried through ``agy``. Inactive saved accounts
-    are served from the last successful active read in a local cache, after
-    verifying that their saved login still names them. ``budget_s`` is an
+    Query saved unified logins in private homes, falling back to the most
+    recent verified usage when unavailable. ``budget_s`` is an
     optional monotonic-wall-clock budget for the whole pass (lock wait
-    included), and ``recovery_margin_s`` is held back from the active query.
+    included), and ``recovery_margin_s`` is reserved across all queries.
     ``clock`` is injectable for tests.
     """
     if not supported() or (
@@ -708,29 +729,65 @@ def list_usage(
             for email in saved
             if live_lower is None or email.lower() != live_lower
         ]
+        # A read never puts a saved login into the shared item. Eligible
+        # accounts are read one at a time through an isolated HOME/Keychain
+        # copy; the local cache is the fallback on failure or out of budget.
         inactive_results: dict[
-            str, tuple[gemini_usage.GeminiUsage | None, str | None]
+            str, tuple[gemini_usage.GeminiUsage | None, str | None, bool]
         ] = {}
+        changed_during_isolation = False
         for email in inactive_saved:
             key = email.lower()
             try:
                 blob = macos_keychain.get_password(STORE_SERVICE, email)
             except macos_keychain.KEYCHAIN_ERRORS:
-                inactive_results[key] = (None, SAVED_LOGIN_UNREADABLE)
+                inactive_results[key] = (None, SAVED_LOGIN_UNREADABLE, False)
                 continue
             if blob is None:
-                inactive_results[key] = (None, SAVED_LOGIN_MISSING)
+                inactive_results[key] = (None, SAVED_LOGIN_MISSING, False)
                 continue
             if not _same_email(blob_email(blob), email):
                 # Never serve a cache row under an account whose stored login
                 # belongs to somebody else.
-                inactive_results[key] = (None, SAVED_LOGIN_MISMATCH)
+                inactive_results[key] = (None, SAVED_LOGIN_MISMATCH, False)
                 continue
-            usage = _cached_usage(email)
+
+            usage: gemini_usage.GeminiUsage | None = None
+            error: str | None = None
+            cached = False
+            if _isolation_eligible(blob):
+                from claude_swap.antigravity_isolation import fetch
+
+                effective = call_timeout()
+                if changed_during_isolation or active_error == LOGIN_CHANGED:
+                    error = LOGIN_CHANGED
+                elif effective is None:
+                    error = BUDGET_EXHAUSTED
+                elif not _same_live(live, _read_live()):
+                    changed_during_isolation = True
+                    error = LOGIN_CHANGED
+                else:
+                    try:
+                        fetched = fetch(email, blob, agy_path=agy_path, timeout_s=effective)
+                    except gemini_usage.GeminiUsageError as exc:
+                        error = _safe_usage_error(exc)
+                    else:
+                        if _usage_mismatch(fetched, email):
+                            error = USAGE_MISMATCH
+                        else:
+                            usage = fetched
+                            _write_cached_usage(email, usage)
+                    if not _same_live(live, _read_live()):
+                        changed_during_isolation = True
+
             if usage is None:
-                inactive_results[key] = (None, INACTIVE_USAGE_UNAVAILABLE)
-            else:
-                inactive_results[key] = (usage, None)
+                fallback = _cached_usage(email)
+                if fallback is not None:
+                    usage = fallback
+                    cached = True
+                elif error is None:
+                    error = INACTIVE_USAGE_UNAVAILABLE
+            inactive_results[key] = (usage, error, cached)
 
         order: list[tuple[str, bool]] = []
         if live_email is not None and live_lower not in saved_lower:
@@ -744,16 +801,16 @@ def list_usage(
                 rows.append(
                     AccountRow(
                         email=email,
-                        active=True,
+                        active=not changed_during_isolation,
                         saved=is_saved,
-                        usage=active_usage,
-                        error=active_error,
+                        usage=None if changed_during_isolation else active_usage,
+                        error=LOGIN_CHANGED if changed_during_isolation else active_error,
                     )
                 )
             else:
-                usage, row_error = inactive_results.get(
+                usage, row_error, row_cached = inactive_results.get(
                     email.lower(),
-                    (None, SAVED_LOGIN_MISSING),
+                    (None, SAVED_LOGIN_MISSING, False),
                 )
                 rows.append(
                     AccountRow(
@@ -762,6 +819,7 @@ def list_usage(
                         saved=is_saved,
                         usage=usage,
                         error=row_error,
+                        cached=row_cached,
                     )
                 )
         return rows
