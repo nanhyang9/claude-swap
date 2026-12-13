@@ -226,11 +226,31 @@ struct AntigravityAccount: Decodable, Hashable, Identifiable {
     let email: String?
     let active: Bool
     let saved: Bool
+    /// Whether `usage` is a cached reading rather than a fresh one. Newer
+    /// Python builds report it explicitly; older ones omit it, where only an
+    /// inactive account was ever given cached usage.
+    let cached: Bool?
     let usage: GeminiUsage?
     let error: String?
 
+    init(
+        email: String?, active: Bool, saved: Bool, cached: Bool? = nil,
+        usage: GeminiUsage?, error: String?
+    ) {
+        self.email = email
+        self.active = active
+        self.saved = saved
+        self.cached = cached
+        self.usage = usage
+        self.error = error
+    }
+
     /// Panel card id; the legacy single-account entry (no email) keeps the old id.
     var id: String { email.map { "antigravity:\($0)" } ?? "gemini" }
+
+    /// The card may call the reading cached only when Python says so; without
+    /// the flag, keep the older rule (inactive accounts show cached usage).
+    var showsCachedUsage: Bool { cached ?? !active }
 }
 
 struct AntigravityAccountList: Decodable {

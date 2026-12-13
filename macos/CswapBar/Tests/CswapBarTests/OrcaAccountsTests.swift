@@ -364,6 +364,53 @@ final class OrcaAccountsTests: XCTestCase {
 
     // MARK: - Cache and menu bar
 
+    func testAntigravityDecodesExplicitCachedFlag() throws {
+        let json = """
+        {"accounts":[\
+        {"email":"cached@example.com","active":false,"saved":true,"cached":true,\
+        "usage":{"buckets":[]},"error":null},\
+        {"email":"fresh@example.com","active":false,"saved":true,"cached":false,\
+        "usage":{"buckets":[]},"error":null}]}
+        """
+        let list = try JSONDecoder().decode(
+            AntigravityAccountList.self, from: Data(json.utf8)
+        )
+
+        XCTAssertEqual(list.accounts.map(\.cached), [true, false])
+        XCTAssertTrue(list.accounts[0].showsCachedUsage)
+        XCTAssertFalse(
+            list.accounts[1].showsCachedUsage,
+            "cached:false marks an inactive reading as current, so no cache note"
+        )
+    }
+
+    func testAntigravityLegacyJSONWithoutCachedFlagKeepsInactiveRule() throws {
+        let json = """
+        {"accounts":[\
+        {"email":"inactive@example.com","active":false,"saved":true,\
+        "usage":{"buckets":[]},"error":null},\
+        {"email":"active@example.com","active":true,"saved":true,\
+        "usage":{"buckets":[]},"error":null}]}
+        """
+        let list = try JSONDecoder().decode(
+            AntigravityAccountList.self, from: Data(json.utf8)
+        )
+
+        XCTAssertNil(list.accounts[0].cached)
+        XCTAssertTrue(list.accounts[0].showsCachedUsage)
+        XCTAssertNil(list.accounts[1].cached)
+        XCTAssertFalse(list.accounts[1].showsCachedUsage)
+    }
+
+    func testAntigravityExplicitCachedReadingWinsOverActiveState() {
+        let account = AntigravityAccount(
+            email: "a@example.com", active: true, saved: true, cached: true,
+            usage: usage("a@example.com"), error: nil
+        )
+
+        XCTAssertTrue(account.showsCachedUsage)
+    }
+
     func testGeminiUsageDecodesFetchedAtForInactiveCache() throws {
         let json = """
         {"accounts":[{"email":"cached@example.com","active":false,"saved":true,\

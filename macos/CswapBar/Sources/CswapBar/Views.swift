@@ -242,6 +242,7 @@ struct ContentView: View {
                 error: account.error,
                 email: account.email,
                 isActive: account.active,
+                showsCachedUsage: account.showsCachedUsage,
                 showsActive: store.antigravityAccounts.count > 1,
                 canRemove: account.saved && account.email != nil,
                 actionsDisabled: store.busyMessage != nil,
@@ -266,6 +267,7 @@ struct ContentView: View {
                 error: store.geminiError,
                 email: nil,
                 isActive: false,
+                showsCachedUsage: false,
                 showsActive: false,
                 canRemove: false,
                 actionsDisabled: true,
@@ -670,6 +672,7 @@ struct GeminiCard: View {
     let error: String?
     let email: String?
     let isActive: Bool
+    let showsCachedUsage: Bool
     let showsActive: Bool
     let canRemove: Bool
     let actionsDisabled: Bool
@@ -775,7 +778,7 @@ struct GeminiCard: View {
                         )
                     }
                 }
-                if !isActive {
+                if showsCachedUsage {
                     if let fetched = usage.fetchedDate {
                         (Text("Cached usage, last checked ")
                             + Text(fetched, style: .relative) + Text(" ago"))
