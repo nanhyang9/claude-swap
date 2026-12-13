@@ -817,31 +817,12 @@ def _snapshot_command(argv: list[str]) -> None:
     )
     parser.add_argument("--json", action="store_true", help="Emit JSON")
     parser.add_argument(
-        "--stdio",
-        action="store_true",
-        help="Run the resident line-delimited JSON server on stdin/stdout",
-    )
-    parser.add_argument(
         "--providers",
-        required=False,
+        required=True,
         metavar="LIST",
         help="Comma-separated subset of: claude,chatgpt,antigravity",
     )
     args = parser.parse_args(argv)
-
-    if args.stdio:
-        if args.providers:
-            parser.error("--providers cannot be combined with --stdio")
-        from claude_swap.snapshot_stdio import serve
-
-        try:
-            sys.exit(serve(sys.stdin, sys.stdout))
-        except KeyboardInterrupt:
-            print(f"\n{dimmed('Operation cancelled')}", file=sys.stderr)
-            sys.exit(130)
-
-    if not args.providers:
-        parser.error("--providers is required unless --stdio is used")
 
     names = [part.strip() for part in args.providers.split(",")]
     try:
@@ -1683,7 +1664,6 @@ Commands:
   %(prog)s chatgpt                    show ChatGPT (Codex) plan usage
   %(prog)s antigravity                show Antigravity (Gemini) plan quota
   %(prog)s snapshot --providers LIST  collect providers in one JSON envelope
-  %(prog)s snapshot --stdio          resident line-delimited JSON server
   %(prog)s antigravity list           show every saved Antigravity account's quota
   %(prog)s antigravity login          sign in to another Antigravity account and save it
   %(prog)s remove <num|email>         remove an account
