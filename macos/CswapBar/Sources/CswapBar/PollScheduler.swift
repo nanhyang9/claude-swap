@@ -231,7 +231,7 @@ final class PollScheduler {
         }
     }
 
-    // MARK: - Blocking (wired by the screen-lock/sleep work later)
+    // MARK: - Blocking
 
     func block(_ reason: PollBlockReason) {
         blockedReasons.insert(reason)
@@ -274,6 +274,7 @@ final class PollScheduler {
                     supportsClaudeSchedule = true
                     claudeSchedule = schedule
                 } else if result.succeeded {
+                    supportsClaudeSchedule = false
                     claudeSchedule = nil
                 }
             }
@@ -338,7 +339,7 @@ final class PollScheduler {
     }
 
     private func advance() {
-        guard !stopped, changesInFlight == 0, inFlight == nil else {
+        guard !stopped, !isBlocked, changesInFlight == 0, inFlight == nil else {
             timer.cancel()
             return
         }

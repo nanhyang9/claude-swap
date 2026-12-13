@@ -368,6 +368,27 @@ final class PollSchedulerTests: XCTestCase {
         fixture.complete(fixture.batches[1], claude: normalClaude)
     }
 
+    func testRelockDuringFetchDefersQueuedWake() {
+        let f = Fixture(enabled: [.claude])
+        f.startScheduler()
+        f.scheduler.block(.screenLocked)
+        f.scheduler.unblock(.screenLocked)
+        f.scheduler.block(.systemAsleep)
+        f.complete(f.batches[0], claude: normalClaude)
+        XCTAssertEqual(f.batches.count, 1)
+        f.scheduler.unblock(.systemAsleep)
+        XCTAssertEqual(f.batches.count, 2)
+    }
+
+    func testReturningToLegacyCLIUsesMinuteChecks() {
+        let f = Fixture(enabled: [.claude])
+        f.startScheduler()
+        f.complete(f.batches[0], claude: normalClaude)
+        f.scheduler.request([.claude], force: true)
+        f.complete(f.batches[1])
+        XCTAssertEqual(f.scheduledOffset(), 60)
+    }
+
     func testUserForceIsAllowedWhileAutomaticIsBlocked() {
         let fixture = Fixture(enabled: [.claude])
         fixture.startScheduler()
