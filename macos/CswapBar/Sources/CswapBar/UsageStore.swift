@@ -159,6 +159,14 @@ final class UsageStore: ObservableObject {
         accountExpansion.setExpanded(account.orderKey, expanded)
     }
 
+    func isAntigravityExpanded(_ account: AntigravityAccount) -> Bool {
+        accountExpansion.isExpanded(account.id, active: account.active)
+    }
+
+    func setAntigravityExpanded(_ account: AntigravityAccount, _ expanded: Bool) {
+        accountExpansion.setExpanded(account.id, expanded)
+    }
+
     func popoverOpened() {
         openCount += 1
         clearMessages()

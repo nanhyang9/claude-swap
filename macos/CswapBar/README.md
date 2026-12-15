@@ -76,7 +76,8 @@ working on it is not something claude-swap is tested for.
 ## Using it
 
 - **Click the icon**: the panel opens under it. The active account is
-  expanded; click any other account to expand it.
+  expanded; click any other account to expand it. Claude and Antigravity
+  cards fold the same way.
 - **Header** (always visible): Refresh, Settings, Quit. Refresh re-reads
   all enabled services immediately. Provider limits and account locks still apply.
 - **Add account**: opens Terminal, runs `claude auth login` (sign in in the

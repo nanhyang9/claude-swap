@@ -239,6 +239,7 @@ struct ContentView: View {
             let orcaSelected = store.isOrcaSelected(email: account.email)
             GeminiCard(
                 usage: account.usage,
+                expanded: binding(for: account),
                 error: account.error,
                 email: account.email,
                 isActive: account.active,
@@ -264,6 +265,7 @@ struct ContentView: View {
         case .gemini:
             GeminiCard(
                 usage: nil,
+                expanded: nil,
                 error: store.geminiError,
                 email: nil,
                 isActive: false,
@@ -288,6 +290,13 @@ struct ContentView: View {
         Binding(
             get: { store.isAccountExpanded(account) },
             set: { store.setAccountExpanded(account, $0) }
+        )
+    }
+
+    private func binding(for account: AntigravityAccount) -> Binding<Bool> {
+        Binding(
+            get: { store.isAntigravityExpanded(account) },
+            set: { store.setAntigravityExpanded(account, $0) }
         )
     }
 }
@@ -669,6 +678,8 @@ struct ChatGPTCard: View {
 
 struct GeminiCard: View {
     let usage: GeminiUsage?
+    /// nil for the placeholder card, which has nothing to fold.
+    let expanded: Binding<Bool>?
     let error: String?
     let email: String?
     let isActive: Bool
@@ -688,6 +699,7 @@ struct GeminiCard: View {
     @State private var confirmingRemove = false
 
     private var displayEmail: String? { email ?? usage?.email }
+    private var isExpanded: Bool { expanded?.wrappedValue ?? true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -710,6 +722,21 @@ struct GeminiCard: View {
                     Pill(text: plan.uppercased(), color: .secondary)
                 }
                 Spacer(minLength: 4)
+                if !isExpanded, let pct = usage?.tightestPct {
+                    Text(verbatim: "\(Int(pct.rounded()))%")
+                        .font(.system(size: 12, weight: .bold).monospacedDigit())
+                        .foregroundStyle(UsageLevel(pct).color)
+                }
+                if expanded != nil {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                }
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                withAnimation(.easeInOut(duration: 0.2)) { expanded?.wrappedValue.toggle() }
             }
             if let email = displayEmail {
                 Text(verbatim: email)
@@ -718,106 +745,118 @@ struct GeminiCard: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            if showsOrcaMismatch {
-                note("Orca selected this account, but agy did not report it as active.")
-            }
-            if let chatAuth, let text = chatAuthNote(chatAuth) {
-                note(text)
-            }
-            if let usage {
-                if usage.buckets.isEmpty {
-                    Text(verbatim: "No quota buckets reported for this account.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                } else if !usage.bucketGroups.isEmpty {
-                    ForEach(usage.bucketGroups) { group in
-                        if usage.bucketGroups.count > 1 {
-                            groupHeader(group)
-                        }
-                        if usage.bucketGroups.count <= 1
-                            || !store.isAntigravityGroupCollapsed(group.name) {
-                            ForEach(group.buckets) { bucket in
-                                UsageBar(
-                                    label: bucket.label,
-                                    pct: bucket.usedPercent,
-                                    reset: bucket.resetDate
-                                )
-                            }
-                        }
-                    }
-                } else {
-                    ForEach(usage.buckets) { bucket in
-                        UsageBar(
-                            label: bucket.label,
-                            pct: bucket.usedPercent,
-                            reset: bucket.resetDate,
-                            labelWidth: 68
-                        )
-                    }
-                }
-                if showsCachedUsage {
-                    if let fetched = usage.fetchedDate {
-                        (Text("Cached usage, last checked ")
-                            + Text(fetched, style: .relative) + Text(" ago"))
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    } else {
-                        note("Cached usage from the last active check.")
-                    }
-                }
-            }
-            if let error {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: error)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let lastSuccess {
-                        (Text("Last successful update ")
-                            + Text(lastSuccess, style: .relative) + Text(" ago"))
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            } else if usage == nil {
-                Text(verbatim: "Loading…")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            }
-            if confirmingRemove {
-                removeConfirmation
-            } else if canRemove || canSyncOrca {
+            if isExpanded {
+                details
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if let group = usage?.primaryBucketGroup {
                 HStack(spacing: 8) {
-                    Spacer()
-                    if canRemove {
-                        Button {
-                            confirmingRemove = true
-                        } label: {
-                            Image(systemName: "trash")
-                        }
-                        .controlSize(.small)
-                        .help("Remove this Antigravity account from Claude Swap")
-                    }
-                    if canSyncOrca {
-                        if isActive {
-                            Button(action: onSyncOrca) {
-                                Image(systemName: "arrow.triangle.2.circlepath")
-                            }
-                            .controlSize(.small)
-                            .accessibilityLabel("Sync Orca with the active agy account")
-                            .help("Sync Orca with the active agy account")
-                        } else {
-                            Button("Switch", action: onSyncOrca)
-                                .controlSize(.small)
-                                .buttonStyle(.borderedProminent)
-                                .help("Switch Orca and the shared agy login. Existing chats may keep their previous login.")
-                        }
-                    }
+                    ForEach(group.buckets) { MiniBar(label: $0.label, pct: $0.usedPercent) }
                 }
-                .disabled(actionsDisabled)
             }
         }
         .card(highlighted: showsActive && isActive)
+    }
+
+    @ViewBuilder
+    private var details: some View {
+        if showsOrcaMismatch {
+            note("Orca selected this account, but agy did not report it as active.")
+        }
+        if let chatAuth, let text = chatAuthNote(chatAuth) {
+            note(text)
+        }
+        if let usage {
+            if usage.buckets.isEmpty {
+                Text(verbatim: "No quota buckets reported for this account.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else if !usage.bucketGroups.isEmpty {
+                ForEach(usage.bucketGroups) { group in
+                    if usage.bucketGroups.count > 1 {
+                        groupHeader(group)
+                    }
+                    if usage.bucketGroups.count <= 1
+                        || !store.isAntigravityGroupCollapsed(group.name) {
+                        ForEach(group.buckets) { bucket in
+                            UsageBar(
+                                label: bucket.label,
+                                pct: bucket.usedPercent,
+                                reset: bucket.resetDate
+                            )
+                        }
+                    }
+                }
+            } else {
+                ForEach(usage.buckets) { bucket in
+                    UsageBar(
+                        label: bucket.label,
+                        pct: bucket.usedPercent,
+                        reset: bucket.resetDate,
+                        labelWidth: 68
+                    )
+                }
+            }
+            if showsCachedUsage {
+                if let fetched = usage.fetchedDate {
+                    (Text("Cached usage, last checked ")
+                        + Text(fetched, style: .relative) + Text(" ago"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                } else {
+                    note("Cached usage from the last active check.")
+                }
+            }
+        }
+        if let error {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let lastSuccess {
+                    (Text("Last successful update ")
+                        + Text(lastSuccess, style: .relative) + Text(" ago"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else if usage == nil {
+            Text(verbatim: "Loading…")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
+        if confirmingRemove {
+            removeConfirmation
+        } else if canRemove || canSyncOrca {
+            HStack(spacing: 8) {
+                Spacer()
+                if canRemove {
+                    Button {
+                        confirmingRemove = true
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .controlSize(.small)
+                    .help("Remove this Antigravity account from Claude Swap")
+                }
+                if canSyncOrca {
+                    if isActive {
+                        Button(action: onSyncOrca) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                        .controlSize(.small)
+                        .accessibilityLabel("Sync Orca with the active agy account")
+                        .help("Sync Orca with the active agy account")
+                    } else {
+                        Button("Switch", action: onSyncOrca)
+                            .controlSize(.small)
+                            .buttonStyle(.borderedProminent)
+                            .help("Switch Orca and the shared agy login. Existing chats may keep their previous login.")
+                    }
+                }
+            }
+            .disabled(actionsDisabled)
+        }
     }
 
     private func note(_ text: String) -> some View {
