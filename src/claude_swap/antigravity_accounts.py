@@ -1,8 +1,9 @@
 # Antigravity(agy) 계정 여러 개의 로그인을 보관하고 사용량을 읽는 모듈
 """Save and read multiple Antigravity (``agy``) account logins.
 
-Antigravity uses the ``gemini`` Keychain service. Its unified login takes
-precedence over the legacy login when both exist. This module keeps a copy of each saved account's
+Antigravity uses the ``gemini`` Keychain service. Its unified login is used
+only while ``~/.gemini/antigravity-unified-session`` exists; otherwise ``agy``
+reads the legacy login, even when both exist. This module keeps a copy of each saved account's
 login blob under its own Keychain item (service ``claude-swap-antigravity``,
 account = email address) and lists usage per account.
 
@@ -18,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import subprocess
 import sys
 import time
@@ -380,8 +382,20 @@ def _stored_email(saved: list[str], email: str) -> str:
 # ---------------------------------------------------------------- live agy item
 
 
+def _session_flag() -> Path:
+    return Path.home() / ".gemini" / "antigravity-unified-session"
+
+
+def _unified_in_use() -> bool:
+    """Whether ``agy`` reads its unified slot. Orca flips this per account."""
+    setting = os.environ.get("AGY_UNIFIED_LOGIN", "").strip().lower()
+    return setting in ("", "1", "true", "on") and _session_flag().exists()
+
+
 def _read_live() -> str | None:
-    unified = macos_keychain.get_password(AGY_SERVICE, UNIFIED_ACCOUNT)
+    unified = None
+    if _unified_in_use():
+        unified = macos_keychain.get_password(AGY_SERVICE, UNIFIED_ACCOUNT)
     if unified is not None:
         if _payload(unified).get("unified") is not True or not blob_email(unified):
             raise AntigravityAccountsError(SAVED_LOGIN_UNREADABLE)
@@ -391,6 +405,18 @@ def _read_live() -> str | None:
 
 def _write_live(blob: str) -> None:
     macos_keychain.set_password(AGY_SERVICE, AGY_ACCOUNT, blob)
+
+
+def _sync_stored(email: str, blob: str) -> None:
+    """Refresh a saved copy, but never replace a unified login with a legacy one.
+
+    Only unified copies can be read while the account is inactive.
+    """
+    if _payload(blob).get("unified") is not True and _isolation_eligible(
+        macos_keychain.get_password(STORE_SERVICE, email)
+    ):
+        return
+    macos_keychain.set_password(STORE_SERVICE, email, blob)
 
 
 def _delete_live() -> None:
@@ -415,7 +441,7 @@ def _lock(timeout: float) -> Iterator[None]:
         lock.release()
 
 
-def _write_marker(mode: str, **slots: str) -> None:
+def _write_marker(mode: str, **slots: str | bool) -> None:
     directory = state_dir()
     directory.mkdir(parents=True, exist_ok=True)
     fsutil.atomic_write_text(_restore_path(), json.dumps({"mode": mode, **slots}) + "\n")
@@ -493,6 +519,12 @@ def recover_pending_swap(*, updated: str | None = None) -> bool:
                 _write_live(value)
             else:
                 macos_keychain.set_password(AGY_SERVICE, account, value)
+        if "session" in data:
+            if data["session"] is True or _payload(updated).get("unified") is True:
+                _session_flag().parent.mkdir(mode=0o700, exist_ok=True)
+                _session_flag().touch(mode=0o600)
+            else:
+                _session_flag().unlink(missing_ok=True)
     except (ValueError, *macos_keychain.KEYCHAIN_ERRORS):
         raise AntigravityAccountsError(RECOVERY_FAILED) from None
     _clear_swap()
@@ -503,18 +535,20 @@ def _begin_swap(live: str | None) -> None:
     """Keep both originals in Keychain. Only presence flags go on disk."""
     unified = macos_keychain.get_password(AGY_SERVICE, UNIFIED_ACCOUNT)
     classic = live
-    if unified is None and _payload(live).get("unified") is True:
-        raise AntigravityAccountsError(LOGIN_CHANGED)
-    if unified is not None:
+    if unified is not None and _unified_in_use():
         if unified != live:
             raise AntigravityAccountsError(LOGIN_CHANGED)
         classic = macos_keychain.get_password(AGY_SERVICE, AGY_ACCOUNT)
+    elif _payload(live).get("unified") is True:
+        raise AntigravityAccountsError(LOGIN_CHANGED)
+    if unified is not None:
         macos_keychain.set_password(STORE_SERVICE, UNIFIED_BACKUP, unified)
     if classic is not None:
         macos_keychain.set_password(STORE_SERVICE, RESTORE_ACCOUNT, classic)
     _write_marker(
         "restore" if classic is not None else "delete",
         unified="restore" if unified is not None else "delete",
+        session=_session_flag().exists(),
     )
 
 
@@ -710,9 +744,7 @@ def list_usage(
                 # read. Keep the saved blob in step without touching the live
                 # item, and remember the successful reading for this account.
                 if live_lower in saved_lower:
-                    macos_keychain.set_password(
-                        STORE_SERVICE, _stored_email(saved, live_email), after
-                    )
+                    _sync_stored(_stored_email(saved, live_email), after)
                     if active_usage is not None:
                         _write_cached_usage(live_email, active_usage)
             else:
@@ -858,7 +890,7 @@ def login(
         original = _read_live()
         orig_email = blob_email(original)
         if original is not None and orig_email is not None:
-            macos_keychain.set_password(STORE_SERVICE, orig_email, original)
+            _sync_stored(orig_email, original)
             _add_to_registry(orig_email)
             out("Saved the current Antigravity login.")
 

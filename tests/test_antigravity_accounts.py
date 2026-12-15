@@ -809,6 +809,81 @@ def _unified(email):
     return json.dumps({"id_token_email": email, "unified": True})
 
 
+def _use_unified_slot():
+    """What agy and Orca do when the unified login becomes the one in use."""
+    aa._session_flag().parent.mkdir(exist_ok=True)
+    aa._session_flag().touch()
+
+
+def test_usage_follows_the_slot_agy_reads(block_real_keychain, monkeypatch):
+    """Orca moved agy to the legacy login; the old unified item is left behind."""
+    store = block_real_keychain
+    legacy = _blob("b@example.com", "legacy")
+    stale = _isolation_blob("a@example.com")
+    saved_b = _isolation_blob("b@example.com")
+    store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, legacy)
+    store.set_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, stale)
+    store.set_password(aa.STORE_SERVICE, "a@example.com", stale)
+    store.set_password(aa.STORE_SERVICE, "b@example.com", saved_b)
+    _seed_accounts("a@example.com", "b@example.com")
+    calls = _install_isolation(
+        monkeypatch, lambda email, blob, timeout: _usage_for(None, 0.97)
+    )
+
+    def run(argv, **kwargs):  # agy omits the email, so only the slot identifies it
+        return _Proc(stdout=json.dumps(_agy_payload(None, 0.1)))
+
+    a, b = aa.list_usage(runner=run)
+
+    assert (a.email, a.active, a.usage.buckets[0].remaining_fraction) == (
+        "a@example.com", False, 0.97,
+    )
+    assert (b.email, b.active, b.usage.buckets[0].remaining_fraction) == (
+        "b@example.com", True, 0.1,
+    )
+    assert [call["email"] for call in calls] == ["a@example.com"]
+    # The legacy login cannot be read in isolation, so the unified copy stays.
+    assert store.get_password(aa.STORE_SERVICE, "b@example.com") == saved_b
+
+    _use_unified_slot()
+    assert aa._read_live() == stale
+    monkeypatch.setenv("AGY_UNIFIED_LOGIN", "0")
+    assert aa._read_live() == legacy
+
+
+def test_login_restores_the_legacy_slot_next_to_a_stale_unified_item(
+    block_real_keychain,
+):
+    store = block_real_keychain
+    legacy = _blob("b@example.com", "legacy")
+    stale = _unified("a@example.com")
+    store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, legacy)
+    store.set_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, stale)
+
+    def sign_in(argv):
+        store.set_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, _unified("c@example.com"))
+        _use_unified_slot()
+        return 0
+
+    assert aa.login(interactive=sign_in, out=lambda _: None) == ("c@example.com", True)
+    assert aa._read_live() == legacy
+    assert store.get_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT) == stale
+    assert not aa._session_flag().exists()
+
+
+def test_recovery_restores_the_unified_session_flag(block_real_keychain):
+    store = block_real_keychain
+    live = _unified("a@example.com")
+    store.set_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, live)
+    _use_unified_slot()
+    aa._begin_swap(live)
+    aa._delete_live()
+    aa._session_flag().unlink()
+
+    assert aa.recover_pending_swap()
+    assert aa._read_live() == live
+
+
 def test_unified_login_saves_second_account_and_restores_classic(block_real_keychain):
     store = block_real_keychain
     old = _blob("a@example.com")
@@ -817,6 +892,7 @@ def test_unified_login_saves_second_account_and_restores_classic(block_real_keyc
 
     def sign_in(argv):
         store.set_password(aa.AGY_SERVICE, "antigravity-unified", new)
+        _use_unified_slot()
         return 0
 
     assert aa.login(interactive=sign_in, out=lambda _: None) == ("b@example.com", True)
@@ -832,6 +908,7 @@ def test_unified_and_classic_coexist_and_recover(block_real_keychain):
     aa._write_live(old)
     aa.add_current()
     store.set_password(aa.AGY_SERVICE, "antigravity-unified", new)
+    _use_unified_slot()
     assert aa.add_current() == ("b@example.com", True)
 
     aa._write_cached_usage("a@example.com", _usage_for("a@example.com", 0.75))
@@ -856,6 +933,7 @@ def test_refresh_unified_login_preserves_the_other_slot(block_real_keychain):
     old = _blob("a@example.com")
     aa._write_live(old)
     store.set_password(aa.AGY_SERVICE, "antigravity-unified", _unified("b@example.com"))
+    _use_unified_slot()
 
     def sign_in(argv):
         store.set_password(aa.AGY_SERVICE, "antigravity-unified", _unified("b@example.com"))
@@ -870,6 +948,7 @@ def test_second_unified_login_and_usage_restore_first(block_real_keychain):
     first = _unified("a@example.com")
     second = _unified("b@example.com")
     store.set_password(aa.AGY_SERVICE, "antigravity-unified", first)
+    _use_unified_slot()
 
     def sign_in(argv):
         assert aa._read_live() is None
