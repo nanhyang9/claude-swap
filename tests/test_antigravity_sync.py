@@ -51,6 +51,8 @@ def _seed(
 ) -> None:
     if live is not None:
         store.set_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, _blob(live, live_token))
+        aa._session_flag().parent.mkdir(exist_ok=True)
+        aa._session_flag().touch()
     for email in saved:
         store.set_password(aa.STORE_SERVICE, email, _blob(email, f"stored-{email}"))
     aa._save_accounts(
@@ -82,7 +84,8 @@ class Env:
         self.on_list: Callable[[Env, int], None] | None = None
         self.on_status: Callable[[Env], None] | None = None
         self.on_select: Callable[[Env], None] | None = None
-        self.status_email = accounts[0][1] if accounts else ""
+        # None reports the login in the slot agy would really read.
+        self.status_email: str | None = accounts[0][1] if accounts else ""
         self.status_rc = 0
         self.status_stdout: str | None = None
         self.status_stderr = ""
@@ -127,7 +130,8 @@ class Env:
             text = (
                 self.status_stdout
                 if self.status_stdout is not None
-                else f"Signed in as {self.status_email} (Google OAuth)."
+                else "Signed in as "
+                f"{self.status_email or aa.blob_email(aa._read_live())} (Google OAuth)."
             )
             return _Proc(self.status_rc, text, self.status_stderr)
         raise AssertionError(f"unexpected command: {argv}")
@@ -376,10 +380,9 @@ def test_expected_id_mismatch_is_rejected(block_real_keychain):
     assert str(exc.value) == sync_mod.ORCA_ID_MISMATCH
 
 
-def test_no_unified_live_aborts_with_add_hint(block_real_keychain):
+def test_no_live_login_aborts_with_add_hint(block_real_keychain):
     store = block_real_keychain
     _seed(store, None, ("a@example.com",))
-    store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, _legacy("a@example.com"))
     env = Env(store, [("id-a", "a@example.com")], "id-a")
 
     with pytest.raises(sync_mod.AntigravitySyncError) as exc:
@@ -387,9 +390,123 @@ def test_no_unified_live_aborts_with_add_hint(block_real_keychain):
 
     assert "add" in str(exc.value)
     assert store.get_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT) is None
-    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == _legacy(
-        "a@example.com"
-    )
+
+
+# ---------------------------------------------------------------- legacy slot
+
+
+def _seed_legacy(store: Any, stale: str | None = "b@example.com") -> Env:
+    """Orca moved agy to a's legacy login and left a unified item behind."""
+    _seed(store, None, ("a@example.com", "b@example.com"))
+    store.set_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT, _legacy("a@example.com"))
+    if stale is not None:
+        store.set_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, _blob(stale, "stale"))
+    env = Env(store, [("id-a", "a@example.com"), ("id-b", "b@example.com")], "id-a")
+    env.status_email = None
+    return env
+
+
+@pytest.mark.parametrize("stale", ["b@example.com", None])
+def test_switch_from_the_legacy_slot_turns_the_unified_session_on(
+    block_real_keychain, stale
+):
+    store = block_real_keychain
+    env = _seed_legacy(store, stale)
+    saved_a = store.get_password(aa.STORE_SERVICE, "a@example.com")
+
+    result = _sync(env, "id-b", "b@example.com")
+
+    assert result.agy_switched is True
+    assert env.selected == "id-b"
+    assert aa._session_flag().exists()
+    assert aa.blob_email(aa._read_live()) == "b@example.com"
+    assert store.get_password(aa.AGY_SERVICE, aa.AGY_ACCOUNT) == _legacy("a@example.com")
+    # A legacy login must not replace the copy that can be switched back to.
+    assert store.get_password(aa.STORE_SERVICE, "a@example.com") == saved_a
+
+
+def test_orca_may_finish_the_switch_in_the_legacy_slot(block_real_keychain):
+    store = block_real_keychain
+    _seed(store, "b@example.com", ("a@example.com", "b@example.com"))
+    saved_a = store.get_password(aa.STORE_SERVICE, "a@example.com")
+    env = Env(store, [("id-a", "a@example.com"), ("id-b", "b@example.com")], "id-b")
+    env.status_email = None
+
+    def select(state: Env) -> None:
+        state.store.set_password(
+            aa.AGY_SERVICE, aa.AGY_ACCOUNT, _legacy("a@example.com")
+        )
+        aa._session_flag().unlink()
+
+    env.on_select = select
+
+    assert _sync(env, "id-a", "a@example.com").agy_switched is True
+    assert aa.blob_email(aa._read_live()) == "a@example.com"
+    assert store.get_password(aa.STORE_SERVICE, "a@example.com") == saved_a
+
+
+@pytest.mark.parametrize("stale", ["b@example.com", None])
+def test_failed_switch_returns_to_the_legacy_slot(block_real_keychain, stale):
+    store = block_real_keychain
+    env = _seed_legacy(store, stale)
+    unified = store.get_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT)
+    env.status_rc = 1
+
+    with pytest.raises(sync_mod.AntigravitySyncError) as exc:
+        _sync(env, "id-b", "b@example.com")
+
+    assert str(exc.value) == sync_mod.AGY_STATUS_FAILED
+    assert not aa._session_flag().exists()
+    assert aa._read_live() == _legacy("a@example.com")
+    assert store.get_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT) == unified
+
+
+def test_rollback_keeps_a_slot_change_made_by_orca(block_real_keychain):
+    store = block_real_keychain
+    _seed(store, "b@example.com", ("a@example.com", "b@example.com"))
+    env = Env(store, [("id-a", "a@example.com"), ("id-b", "b@example.com")], "id-b")
+    env.status_email = None
+    env.select_rc = 1
+
+    def select(state: Env) -> None:
+        state.store.set_password(
+            aa.AGY_SERVICE, aa.AGY_ACCOUNT, _legacy("a@example.com")
+        )
+        aa._session_flag().unlink()
+
+    env.on_select = select
+
+    with pytest.raises(sync_mod.AntigravitySyncError) as exc:
+        _sync(env, "id-a", "a@example.com")
+
+    assert str(exc.value) == sync_mod.EXTERNAL_CHANGE
+    assert not aa._session_flag().exists()
+    assert aa.blob_email(aa._read_live()) == "a@example.com"
+
+
+def test_resync_of_the_active_legacy_account_writes_nothing(block_real_keychain):
+    store = block_real_keychain
+    env = _seed_legacy(store)
+    unified = store.get_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT)
+
+    result = _sync(env, "id-a", "a@example.com")
+
+    assert (result.agy_switched, result.orca_changed) == (False, False)
+    assert not aa._session_flag().exists()
+    assert store.get_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT) == unified
+
+
+def test_unsaved_leftover_unified_login_is_not_overwritten(block_real_keychain):
+    store = block_real_keychain
+    env = _seed_legacy(store, "c@example.com")
+
+    with pytest.raises(sync_mod.AntigravitySyncError) as exc:
+        _sync(env, "id-b", "b@example.com")
+
+    assert str(exc.value) == sync_mod.LEFTOVER_NOT_SAVED
+    assert aa.blob_email(
+        store.get_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT)
+    ) == "c@example.com"
 
 
 def test_current_account_not_saved_aborts(block_real_keychain):

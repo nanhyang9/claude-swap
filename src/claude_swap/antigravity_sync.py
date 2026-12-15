@@ -3,13 +3,15 @@
 
 ``cswap antigravity sync --account ID --email EMAIL`` addresses the two
 independent pieces of state a new Orca agent and a terminal ``agy`` session
-read: Orca's own ``selectedAccountId`` and the shared ``gemini`` /
-``antigravity-unified`` Keychain login. They can disagree, so this command
+read: Orca's own ``selectedAccountId`` and the shared ``gemini`` Keychain
+login. They can disagree, so this command
 verifies both, changes only what is needed, and re-verifies after every write.
 
 Every operation runs under ``antigravity_accounts._lock`` and refuses to start
-while a restore marker is pending. Only the unified Keychain item is written;
-the legacy ``gemini`` / ``antigravity`` item is never changed. The lock serializes Claude Swap only. Keychain reads and writes are separate,
+while a restore marker is pending. Only the unified Keychain item and the
+session flag that makes ``agy`` read it are written; the legacy ``gemini`` /
+``antigravity`` item is never changed here, though Orca may move ``agy`` back
+to it when the selected account uses a legacy login. The lock serializes Claude Swap only. Keychain reads and writes are separate,
 so we check for external changes before writing and before rollback.
 """
 
@@ -51,7 +53,7 @@ REGISTRY_INCONSISTENT = (
     "Remove the duplicate account first."
 )
 LIVE_MISSING = (
-    "Antigravity (`agy`) is not signed in with a unified login. "
+    "Antigravity (`agy`) is not signed in. "
     "Sign in first, or add the account with `cswap antigravity add`."
 )
 CURRENT_NOT_SAVED = (
@@ -61,6 +63,10 @@ CURRENT_NOT_SAVED = (
 CURRENT_COPY_MISMATCH = (
     "The saved Antigravity login for the current account is unusable or "
     "belongs to a different email. Add the account again."
+)
+LEFTOVER_NOT_SAVED = (
+    "Another Antigravity login is on this Mac but not saved in Claude Swap. "
+    "Select that account in Orca and add it with `cswap antigravity add` first."
 )
 TARGET_NOT_SAVED = (
     "The target Antigravity account is not saved in Claude Swap. "
@@ -161,20 +167,19 @@ def _same(left: str | None, right: str | None) -> bool:
     )
 
 
-def _unified_email(blob: str | None) -> str | None:
-    """Validate a unified login blob without exposing any of its fields."""
-    if not blob:
-        return None
-    payload = aa._payload(blob)
-    if payload.get("unified") is not True:
-        return None
-    token = payload.get("token")
+def _login_email(blob: str | None) -> str | None:
+    """Validate a login blob without exposing any of its fields."""
+    token = aa._payload(blob).get("token")
     if not isinstance(token, dict):
         return None
     access = token.get("access_token")
     if not isinstance(access, str) or not access.strip():
         return None
     return aa.blob_email(blob)
+
+
+def _unified_email(blob: str | None) -> str | None:
+    return _login_email(blob) if aa._payload(blob).get("unified") is True else None
 
 
 def _saved_key(saved: list[str], email: str) -> str | None:
@@ -228,13 +233,29 @@ def _set(service: str, account: str, value: str) -> None:
         raise AntigravitySyncError(KEYCHAIN_WRITE_FAILED) from None
 
 
+def _save_copy(key: str, blob: str) -> None:
+    """Update a saved login; a legacy one never replaces a unified copy."""
+    saved = _get(aa.STORE_SERVICE, key)
+    if blob == saved or (_unified_email(saved) and not _unified_email(blob)):
+        return
+    _set(aa.STORE_SERVICE, key, blob)
+    if _get(aa.STORE_SERVICE, key) != blob:
+        raise AntigravitySyncError(KEYCHAIN_WRITE_FAILED)
+
+
 def _read_live() -> str | None:
-    return _get(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT)
+    """The login in the slot ``agy`` reads right now."""
+    try:
+        return aa._read_live()
+    except aa.AntigravityAccountsError:
+        return None
+    except macos_keychain.KEYCHAIN_ERRORS:
+        raise AntigravitySyncError(KEYCHAIN_UNREADABLE) from None
 
 
 def _read_verified_live() -> tuple[str, str]:
     blob = _read_live()
-    email = _unified_email(blob)
+    email = _login_email(blob)
     if blob is None or email is None:
         raise AntigravitySyncError(LIVE_MISSING)
     return blob, email
@@ -411,7 +432,7 @@ def _orca_finish(
         # Someone else changed Orca; never blindly resubmit the selection.
         raise AntigravitySyncError(ORCA_CHANGED)
 
-    if not _same(_unified_email(_read_live()), email):
+    if not _same(_login_email(_read_live()), email):
         raise AntigravitySyncError(LOGIN_CHANGED)
     _select(orca_path, target, runner)
     try:
@@ -431,19 +452,29 @@ def _orca_finish(
 # ---------------------------------------------------------------- swap recovery
 
 
-def _rollback(original: str, written: str, target_key: str) -> None:
-    """Never restore across an observed external change or token rotation."""
+def _rollback(
+    original: str, unified: str | None, session: bool, written: str, target_key: str
+) -> None:
+    """Never restore across an observed external change or token rotation.
+
+    ``unified`` and ``session`` are the unified item and flag before the switch.
+    """
     try:
-        current = _read_live()
-        if current == original:
+        current = _get(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT)
+        if current == unified and _read_live() == original:
             return
-        if current == written:
-            _set(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, original)
+        # A flag that vanished after the switch means Orca moved agy itself.
+        if current == written and (aa._session_flag().exists() or not session):
+            aa._set_session_flag(session)
+            if unified is None:
+                macos_keychain.delete_password(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT)
+            else:
+                _set(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, unified)
             if _read_live() == original:
                 return
-        elif current and _same(_unified_email(current), target_key):
+        elif current != written and _same(_unified_email(current), target_key):
             _set(aa.STORE_SERVICE, target_key, current)
-    except AntigravitySyncError:
+    except (AntigravitySyncError, *macos_keychain.KEYCHAIN_ERRORS):
         raise AntigravitySyncError(RESTORE_FAILED) from None
     raise AntigravitySyncError(EXTERNAL_CHANGE)
 
@@ -462,10 +493,13 @@ def _sync_locked(
         original, live_email = _read_verified_live()
         target_key = _saved_key(saved, email)
         target_blob = _get(aa.STORE_SERVICE, target_key) if target_key else None
-        if target_key and not _same(_unified_email(target_blob), email):
+        switching = not _same(live_email, email)
+        usable = _unified_email if switching else _login_email
+        if target_key and not _same(usable(target_blob), email):
             raise AntigravitySyncError(TARGET_INVALID)
 
-        switching = not _same(live_email, email)
+        unified = _get(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT)
+        session = aa._session_flag().exists()
         if switching:
             current_key = _saved_key(saved, live_email)
             if not current_key:
@@ -475,26 +509,27 @@ def _sync_locked(
                 raise AntigravitySyncError(CURRENT_COPY_MISMATCH)
             if not target_key or not target_blob:
                 raise AntigravitySyncError(TARGET_NOT_SAVED)
-            _ensure_stdin_fits(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, original)
+            if unified is not None:
+                if not _saved_key(saved, aa.blob_email(unified) or ""):
+                    raise AntigravitySyncError(LEFTOVER_NOT_SAVED)
+                _ensure_stdin_fits(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, unified)
             _ensure_stdin_fits(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, target_blob)
             if _read_live() != original:
                 raise AntigravitySyncError(EXTERNAL_CHANGE)
             # This is a permanent switch. A temporary login recovery marker
             # could later restore a stale token over a newer external login.
-            if current_copy != original:
-                _set(aa.STORE_SERVICE, current_key, original)
-            if _get(aa.STORE_SERVICE, current_key) != original:
-                raise AntigravitySyncError(KEYCHAIN_WRITE_FAILED)
+            _save_copy(current_key, original)
             if _get(aa.STORE_SERVICE, target_key) != target_blob or _read_live() != original:
                 raise AntigravitySyncError(EXTERNAL_CHANGE)
 
         try:
             if switching:
                 _set(aa.AGY_SERVICE, aa.UNIFIED_ACCOUNT, target_blob)
-            if not _same(_unified_email(_read_live()), email):
+                aa._set_session_flag(True)
+            if not _same(_login_email(_read_live()), email):
                 raise AntigravitySyncError(LOGIN_CHANGED)
             _agy_status(email, agy_path, runner)
-            if not _same(_unified_email(_read_live()), email):
+            if not _same(_login_email(_read_live()), email):
                 raise AntigravitySyncError(LOGIN_CHANGED)
             changed = _orca_finish(
                 orca_path=orca_path, runner=runner, before=before, target=target, email=email
@@ -502,12 +537,12 @@ def _sync_locked(
             final, final_email = _read_verified_live()
             if not _same(final_email, email):
                 raise AntigravitySyncError(LOGIN_CHANGED)
-            if target_key and final != target_blob:
-                _set(aa.STORE_SERVICE, target_key, final)
+            if target_key:
+                _save_copy(target_key, final)
             return SyncResult(target.id, email, changed, switching)
         except (Exception, KeyboardInterrupt):
             if switching and target_key and target_blob:
-                _rollback(original, target_blob, target_key)
+                _rollback(original, unified, session, target_blob, target_key)
             raise
 
 

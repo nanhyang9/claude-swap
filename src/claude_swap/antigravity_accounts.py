@@ -386,6 +386,14 @@ def _session_flag() -> Path:
     return Path.home() / ".gemini" / "antigravity-unified-session"
 
 
+def _set_session_flag(on: bool) -> None:
+    if on:
+        _session_flag().parent.mkdir(mode=0o700, exist_ok=True)
+        _session_flag().touch(mode=0o600)
+    else:
+        _session_flag().unlink(missing_ok=True)
+
+
 def _unified_in_use() -> bool:
     """Whether ``agy`` reads its unified slot. Orca flips this per account."""
     setting = os.environ.get("AGY_UNIFIED_LOGIN", "").strip().lower()
@@ -520,11 +528,9 @@ def recover_pending_swap(*, updated: str | None = None) -> bool:
             else:
                 macos_keychain.set_password(AGY_SERVICE, account, value)
         if "session" in data:
-            if data["session"] is True or _payload(updated).get("unified") is True:
-                _session_flag().parent.mkdir(mode=0o700, exist_ok=True)
-                _session_flag().touch(mode=0o600)
-            else:
-                _session_flag().unlink(missing_ok=True)
+            _set_session_flag(
+                data["session"] is True or _payload(updated).get("unified") is True
+            )
     except (ValueError, *macos_keychain.KEYCHAIN_ERRORS):
         raise AntigravityAccountsError(RECOVERY_FAILED) from None
     _clear_swap()
