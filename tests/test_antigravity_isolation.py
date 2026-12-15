@@ -8,6 +8,7 @@ import json
 import os
 import shlex
 import subprocess
+import sys
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -23,6 +24,10 @@ EMAIL = "a@example.com"
 OTHER = "b@example.com"
 AGY = "/fake/agy"
 SECURITY = "/usr/bin/security"
+
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="Antigravity accounts use the macOS Keychain"
+)
 
 
 class _Proc:

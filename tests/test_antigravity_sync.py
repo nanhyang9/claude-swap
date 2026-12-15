@@ -20,6 +20,10 @@ from claude_swap.exceptions import ClaudeSwitchError
 ORCA = "/fake/Orca.app/Contents/Resources/bin/orca"
 AGY = "/fake/agy"
 
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="Antigravity accounts use the macOS Keychain"
+)
+
 
 @pytest.fixture(autouse=True)
 def _mac(monkeypatch):

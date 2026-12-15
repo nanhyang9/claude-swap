@@ -23,6 +23,10 @@ _FRACTIONS = {
     "c@example.com": 0.25,
 }
 
+pytestmark = pytest.mark.skipif(
+    sys.platform == "win32", reason="Antigravity accounts use the macOS Keychain"
+)
+
 
 @pytest.fixture(autouse=True)
 def _mac_antigravity(monkeypatch):
