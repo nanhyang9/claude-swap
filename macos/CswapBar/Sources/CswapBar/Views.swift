@@ -231,6 +231,7 @@ struct ContentView: View {
         case .chatgpt:
             ChatGPTCard(
                 usage: store.chatgpt,
+                expanded: $store.chatgptExpanded,
                 error: store.chatgptError,
                 lastSuccess: store.chatgptLastSuccess
             )
@@ -598,8 +599,12 @@ struct UsageBar: View {
 
 struct ChatGPTCard: View {
     let usage: ChatGPTUsage?
+    @Binding var expanded: Bool
     let error: String?
     let lastSuccess: Date?
+
+    /// Loading and error text has nothing to fold, so it always shows.
+    private var isExpanded: Bool { expanded || usage == nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -622,55 +627,84 @@ struct ChatGPTCard: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                 }
+                if !isExpanded,
+                   let pct = usage?.limits.flatMap(\.windows).map(\.usedPercent).max() {
+                    Text(verbatim: "\(Int(pct.rounded()))%")
+                        .font(.system(size: 12, weight: .bold).monospacedDigit())
+                        .foregroundStyle(UsageLevel(pct).color)
+                }
+                if usage != nil {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                }
             }
-            if let usage {
-                if usage.limits.isEmpty {
-                    Text(verbatim: "No rate limits reported for this plan.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard usage != nil else { return }
+                withAnimation(.easeInOut(duration: 0.2)) { expanded.toggle() }
+            }
+            if isExpanded {
+                details
+                    .transition(.opacity.combined(with: .move(edge: .top)))
+            } else if let limit = usage?.limits.first {
+                HStack(spacing: 8) {
+                    ForEach(limit.windows) { MiniBar(label: $0.label, pct: $0.usedPercent) }
                 }
-                ForEach(usage.limits) { limit in
-                    if usage.limits.count > 1 {
-                        Text(verbatim: limit.name)
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(limit.windows) { w in
-                        UsageBar(label: w.label, pct: w.usedPercent, reset: w.resetDate)
-                    }
-                    if limit.limitReached == true {
-                        Text(verbatim: "Limit reached")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(UsageLevel.critical.color)
-                    }
-                }
-                if let credits = usage.credits {
-                    if credits.unlimited == true {
-                        Text(verbatim: "Credits: unlimited").font(.system(size: 10)).foregroundStyle(.secondary)
-                    } else if let balance = credits.balance, !balance.isEmpty {
-                        Text(verbatim: "Credits: \(balance)").font(.system(size: 10)).foregroundStyle(.secondary)
-                    }
-                }
-            } else if let error {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: error)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let lastSuccess {
-                        (Text("Last successful update ")
-                            + Text(lastSuccess, style: .relative) + Text(" ago"))
-                            .font(.system(size: 10))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            } else {
-                Text(verbatim: "Loading…")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
             }
         }
         .card()
+    }
+
+    @ViewBuilder
+    private var details: some View {
+        if let usage {
+            if usage.limits.isEmpty {
+                Text(verbatim: "No rate limits reported for this plan.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            ForEach(usage.limits) { limit in
+                if usage.limits.count > 1 {
+                    Text(verbatim: limit.name)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(limit.windows) { w in
+                    UsageBar(label: w.label, pct: w.usedPercent, reset: w.resetDate)
+                }
+                if limit.limitReached == true {
+                    Text(verbatim: "Limit reached")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(UsageLevel.critical.color)
+                }
+            }
+            if let credits = usage.credits {
+                if credits.unlimited == true {
+                    Text(verbatim: "Credits: unlimited").font(.system(size: 10)).foregroundStyle(.secondary)
+                } else if let balance = credits.balance, !balance.isEmpty {
+                    Text(verbatim: "Credits: \(balance)").font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+            }
+        } else if let error {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: error)
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let lastSuccess {
+                    (Text("Last successful update ")
+                        + Text(lastSuccess, style: .relative) + Text(" ago"))
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } else {
+            Text(verbatim: "Loading…")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+        }
     }
 }
 

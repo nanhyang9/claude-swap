@@ -167,6 +167,12 @@ final class UsageStore: ObservableObject {
         accountExpansion.setExpanded(account.id, expanded)
     }
 
+    /// The single ChatGPT account is always the active one, so it starts open.
+    var chatgptExpanded: Bool {
+        get { accountExpansion.isExpanded(Self.chatgptSource, active: true) }
+        set { accountExpansion.setExpanded(Self.chatgptSource, newValue) }
+    }
+
     func popoverOpened() {
         openCount += 1
         clearMessages()
